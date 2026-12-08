@@ -72,6 +72,7 @@ step_check() {
     echo "RAM:        $(free -g | awk '/^Mem:/ {print $2 " GB total, " $7 " GB available"}')"
     echo "/dev/shm:   $(df -h /dev/shm | awk 'NR==2 {print $2 " total, " $4 " free"}')"
     echo "disk (.):   $(df -h . | awk 'NR==2 {print $4 " free"}')"
+    echo "open files: $(ulimit -n) (ulimit -n)"
     if command -v tmux >/dev/null; then
         echo "tmux:       $(tmux -V)"
     else

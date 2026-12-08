@@ -112,7 +112,7 @@ clone-VPA/
 │       │                        dual-arm simulator (100 Hz, zero-order hold)
 │       └── dual_arm_assembly.py Task T2 with a ManiSkill3-style API, expert, role-order master, runner,
 │                                pd_ee_delta_pose conversion
-├── tests/                       192 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
+├── tests/                       196 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
 ├── run_sitl_demo.py             asyncio master / clone / executor loops on a virtual clock (T1 and T2);
 │                                trained-network evaluation with --checkpoint and --eval-suite t1
 ├── run_t1_training.py           one-command T1 training: expert collection and Stages 1-5 (smoke, ncp-l4)
@@ -127,7 +127,7 @@ clone-VPA/
 ## Quick start
 
 ```bash
-python -m pytest                          # 192 tests (191 run, 1 opt-in), about 2 minutes on a 2-core CPU
+python -m pytest                          # 196 tests (195 run, 1 opt-in), about 2 minutes on a 2-core CPU
 
 # Task T1: antipodal crossing
 python run_sitl_demo.py                                   # N_a = 8, wind W1, master joint mode
@@ -203,6 +203,12 @@ starting point that has not been run on an L4 yet (see Status).
   manifest (`training/shards.py`). It is loaded once and kept on the training device; `--data-dir /dev/shm/...`
   keeps the shards off the block device and `mmap=True` maps them instead. Frames are rendered in batches on
   the training device. After Stage 1 the frozen latents are cached once, so Stages 2 to 5 read no images.
+* **Expert collection.** The episodes are rolled out in `--collect-workers` spawned processes (default:
+  min(8, CPU count)). A worker returns NumPy arrays and plain Python values, never a `torch.Tensor`: under
+  PyTorch's default `file_descriptor` sharing strategy each returned tensor keeps one file open in the
+  parent, and a few hundred episodes exceed the usual limit of 1024 (`received 0 items of ancdata`). The
+  workers also switch to the `file_system` strategy as a safeguard. Progress, rate and ETA are logged at every
+  10 % of the episodes and at least once a minute, and a failing job stops the collection with its error.
 * **Precision.** On CUDA the ViT, MLP and transformer passes run under `torch.autocast(dtype=torch.bfloat16)`
   with TF32 matmuls. The VICReg and SIGReg statistics (FP64), γ̄* and the standardization statistics, P_bus
   and the RVQ (assignment, codebook updates, restarts) and every safety computation run with autocast and

@@ -18,7 +18,9 @@ import json
 import math
 import os
 import sys
+import time
 import warnings
+from multiprocessing.reduction import ForkingPickler
 from dataclasses import replace
 from pathlib import Path
 
@@ -397,6 +399,116 @@ def test_deterministic_runs_are_bit_identical_and_stages_reseed(tmp_path):
     run.reseed("stage3")
     assert not torch.equal(torch.rand(4, generator=run.g), first)
     log.close()
+
+
+COLLECT_PROFILE = replace(PL.PROFILES["smoke"], cells=((2, "W0", 0), (2, "W1", 1)), episodes_per_cell=4, t_max=2.0)
+
+
+def _collect_jobs(P=COLLECT_PROFILE, seed=0, **change):
+    jobs = PL.collect_grid(P, seed)
+    for j in jobs:
+        j.update(H=32, t_max=P.t_max, f_dec=P.f_dec, v_h=P.v_h, **change)
+    return jobs
+
+
+def _collect_run(tmp_path, workers, name):
+    log = PL.MetricLog(tmp_path / name / "metrics.jsonl", echo=False)
+    return PL.Run(P=COLLECT_PROFILE, out=tmp_path / name, data_dir=tmp_path / name / "data", device=CPU,
+                  prec=PL.Precision(CPU, "off"), log=log, seed=0, workers=workers)
+
+
+def _walk(obj):
+    yield obj
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from _walk(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _walk(v)
+
+
+def test_collection_worker_returns_no_torch_objects():
+    """What crosses the process pool: NumPy arrays and Python scalars only, so no tensor storage is shared."""
+    job = _collect_jobs()[1]
+    rng = torch.get_rng_state()
+    res = PL._collect_one(job)
+    assert torch.equal(torch.get_rng_state(), rng)              # the caller's global RNG is left alone
+    assert not any(torch.is_tensor(o) for o in _walk(res))
+    assert b"torch" not in bytes(ForkingPickler.dumps(res))     # no torch reduction is used at all
+    arrays = {k: v for k, v in res["episode"].items() if isinstance(v, np.ndarray)}
+    assert set(arrays) == {"p", "v", "a_bar", "flags", "A", "prim", "goals", "yaw", "u_M"}
+    ep = PL._episode_from_numpy(res["episode"])
+    assert ep.p.dtype == torch.float64 and ep.flags.dtype == torch.uint8 and ep.prim.dtype == torch.int64
+    assert ep.A.dtype == torch.float32 and ep.T == res["meta"]["decisions"] > 0
+    again = PL._collect_one(job)                                # the job alone fixes the episode
+    assert all(np.array_equal(arrays[k], again["episode"][k]) for k in arrays)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counts open file descriptors through /proc")
+def test_parallel_collection_keeps_no_descriptors_and_matches_serial(tmp_path):
+    """The NCP failure: tensors returned through the pool kept one open descriptor each in the parent."""
+    jobs = _collect_jobs()
+    par = _collect_run(tmp_path, 2, "par")
+    before = len(os.listdir("/proc/self/fd"))
+    res = PL.run_collection_jobs(par, jobs)
+    held = len(os.listdir("/proc/self/fd"))
+    # the 8 episodes carry 72 arrays; as tensors they kept 72 descriptors open while the results lived
+    assert held - before <= 4, (before, held)
+    ser = PL.run_collection_jobs(_collect_run(tmp_path, 1, "ser"), jobs)
+    meta = lambda rs: json.dumps([r["meta"] for r in rs], sort_keys=True)      # NaN makespans compare as text
+    assert meta(res) == meta(ser)
+    for a, b in zip(res, ser):
+        assert a["episode"].keys() == b["episode"].keys()
+        for k, v in a["episode"].items():
+            assert np.array_equal(v, b["episode"][k]) if isinstance(v, np.ndarray) else v == b["episode"][k]
+    par.log.close()
+    ev = [json.loads(line) for line in (tmp_path / "par" / "metrics.jsonl").read_text().splitlines()]
+    prog = [e for e in ev if e.get("event") == "progress"]
+    assert prog and prog[-1]["done"] == prog[-1]["total"] == len(jobs) and prog[-1]["workers"] == 2
+    assert [e["done"] for e in prog] == sorted(e["done"] for e in prog)
+
+
+def test_failing_collection_job_stops_the_pool(tmp_path):
+    """A job that raises ends the collection with its own error instead of leaving the run waiting."""
+    jobs = _collect_jobs()[:3]
+    jobs[1]["wind"] = "W9"
+    t0 = time.time()
+    with pytest.raises(ValueError, match="unknown wind"):
+        PL.run_collection_jobs(_collect_run(tmp_path, 2, "bad"), jobs)
+    assert time.time() - t0 < 120
+
+
+def test_collect_progress_lines():
+    lines, events = [], []
+
+    class Log:
+        def say(self, stage, text):
+            lines.append(text)
+
+        def write(self, stage, **kv):
+            events.append(kv)
+
+    class FakeRun:
+        log = Log()
+
+    meta = {"success": True, "decisions": 10, "n_agents": 2}
+    prog = PL.CollectProgress(FakeRun(), 25, 4, every_s=1e9)
+    for _ in range(25):
+        prog.add(meta)
+        prog.maybe_log()
+    assert [e["done"] for e in events] == [3, 6, 9, 12, 15, 18, 21, 24, 25]        # every 10 % and the end
+    last = lines[-1]
+    assert last.startswith("25/25 episodes (100%)") and "ETA 0s" in last and "500 agent-decisions" in last
+    assert events[-1]["expert_success"] == 1.0 and events[-1]["agent_decisions"] == 500
+    lines.clear(), events.clear()
+    idle = PL.CollectProgress(FakeRun(), 10, 4, every_s=0.05)
+    idle.maybe_log()
+    assert not lines                                         # nothing due yet
+    time.sleep(0.06)
+    assert idle.timeout() == 0.05                            # the timed line is due now
+    idle.maybe_log()
+    assert lines == [lines[0]] and "waiting for the first episode" in lines[0] and events[0]["eta_s"] is None
+    assert PL._hms(3725) == "1h02m05s" and PL._hms(192) == "3m12s" and PL._hms(9.6) == "10s"
 
 
 def test_bundle_loads_and_is_validated(run_dir, tmp_path):

@@ -53,6 +53,7 @@ import subprocess
 import sys
 import time
 import warnings
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -404,23 +405,149 @@ def collect_grid(P: Profile, seed: int = 0) -> List[dict]:
     return jobs
 
 
+def _episode_to_numpy(ep: Episode) -> dict:
+    """Fields of ``ep`` with every tensor as a NumPy array (picklable by value, no torch object inside)."""
+    return {f.name: (getattr(ep, f.name).detach().cpu().numpy() if torch.is_tensor(getattr(ep, f.name))
+                     else getattr(ep, f.name)) for f in fields(Episode)}
+
+
+def _episode_from_numpy(d: dict) -> Episode:
+    return Episode(**{k: torch.from_numpy(v) if isinstance(v, np.ndarray) else v for k, v in d.items()})
+
+
 def _collect_one(job: dict) -> dict:
-    """One privileged-expert episode behind the real message path and executor (top level: picklable)."""
+    """One privileged-expert episode behind the real message path and executor (top level: picklable).
+
+    Runs in a collection worker process, so the return value holds only NumPy
+    arrays and Python scalars: a ``torch.Tensor`` returned through a process pool
+    is shared through one open file descriptor per storage under PyTorch's
+    default ``file_descriptor`` strategy, and a few hundred episodes exceed the
+    usual limit of 1024 open files (``RuntimeError: received 0 items of
+    ancdata``). The global RNGs are seeded from the job, so an episode does not
+    depend on which worker runs it or on what that worker ran before.
+    """
+    threads = torch.get_num_threads()
     torch.set_num_threads(1)
-    env = AntipodalCrossing(CrossingConfig(n_agents=job["n_agents"], wind=job["wind"], v_h=job["v_h"],
-                                           T_max=job["t_max"], seed=job["seed"], angle_jitter_deg=job["jitter"]))
-    g = torch.Generator().manual_seed(job["seed"] * 7919 + 13)
-    master = ModeMaster(job["n_agents"], g, u_g=job["u_g"])
-    pol = ExpertChunkPolicy(env, H=job["H"], mode_source="master", default_h=1 if job["u_g"] % 2 == 0 else -1)
-    runner = CrossingRunner(env, pol, master, f_dec=job["f_dec"], record_every=1, generator=g,
-                            executor_cfg=ExecutorConfig(safety=env.safety, H=job["H"], v_hold=0.25))
-    res = runner.run()
-    ep = episode_from_records(res.records, env, job["f_dec"], job["text"])
+    try:
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(job["seed"])
+            env = AntipodalCrossing(CrossingConfig(n_agents=job["n_agents"], wind=job["wind"], v_h=job["v_h"],
+                                                   T_max=job["t_max"], seed=job["seed"],
+                                                   angle_jitter_deg=job["jitter"]))
+            g = torch.Generator().manual_seed(job["seed"] * 7919 + 13)
+            master = ModeMaster(job["n_agents"], g, u_g=job["u_g"])
+            pol = ExpertChunkPolicy(env, H=job["H"], mode_source="master", default_h=1 if job["u_g"] % 2 == 0 else -1)
+            runner = CrossingRunner(env, pol, master, f_dec=job["f_dec"], record_every=1, generator=g,
+                                    executor_cfg=ExecutorConfig(safety=env.safety, H=job["H"], v_hold=0.25))
+            res = runner.run()
+            ep = episode_from_records(res.records, env, job["f_dec"], job["text"])
+    finally:
+        torch.set_num_threads(threads)
     meta = {k: job[k] for k in ("n_agents", "wind", "u_g", "seed", "jitter")}
     meta.update(success=bool(res.success), makespan=float(res.makespan), d_min=float(res.d_min),
-                fallbacks=int(res.fallback_events), decisions=0 if ep is None else ep.T,
+                fallbacks=int(res.fallback_events), decisions=0 if ep is None else int(ep.T),
                 label_u_g=None if ep is None else int(ep.u_g))
-    return {"episode": None if ep is None else asdict(ep), "meta": meta}
+    return {"episode": None if ep is None else _episode_to_numpy(ep), "meta": meta}
+
+
+def _collect_worker_init() -> None:
+    """Initializer of a collection worker process."""
+    torch.set_num_threads(1)
+    # Safeguard only: the workers return no tensors. Should one cross the pool after all, it travels as a
+    # shared-memory file instead of an open file descriptor in the parent.
+    if "file_system" in torch.multiprocessing.get_all_sharing_strategies():
+        torch.multiprocessing.set_sharing_strategy("file_system")
+
+
+def _hms(seconds: float) -> str:
+    s = int(round(max(0.0, seconds)))
+    h, m = divmod(s, 3600)
+    m, s = divmod(m, 60)
+    return f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s" if m else f"{s}s"
+
+
+class CollectProgress:
+    """Progress of the expert collection: a line at every 10 % of the episodes and at least every ``every_s``.
+
+    The timed line also appears when no episode has finished since the last
+    one, so a stalled collection shows up in the log. Every line is also a
+    ``progress`` event in ``metrics.jsonl``.
+    """
+
+    def __init__(self, run: Run, total: int, workers: int, every_s: float = 60.0):
+        self.run, self.total, self.workers, self.every_s = run, total, workers, every_s
+        self.t0 = self.t_last = time.time()
+        self.done = self.ok = self.rows = 0
+        self.step = max(1, math.ceil(total / 10))
+        self.next_mark = self.step
+
+    def timeout(self) -> float:
+        """Seconds until the next timed line is due."""
+        return max(0.05, self.every_s - (time.time() - self.t_last))
+
+    def add(self, meta: dict) -> None:
+        self.done += 1
+        self.ok += bool(meta["success"])
+        self.rows += int(meta["decisions"]) * int(meta["n_agents"])
+
+    def maybe_log(self) -> None:
+        now = time.time()
+        if not (self.done >= self.next_mark or self.done == self.total or now - self.t_last >= self.every_s):
+            return
+        while self.next_mark <= self.done:
+            self.next_mark += self.step
+        self.t_last = now
+        wall = now - self.t0
+        rate = self.done / wall * 60.0 if wall > 0 else 0.0
+        eta = wall / self.done * (self.total - self.done) if self.done else None
+        if self.done:
+            text = (f"{self.done}/{self.total} episodes ({100 * self.done / self.total:.0f}%), {_hms(wall)} elapsed, "
+                    f"{rate:.1f} episodes/min, ETA {_hms(eta)} | expert success {self.ok / self.done:.2f}, "
+                    f"{self.rows:,} agent-decisions")
+        else:
+            text = f"0/{self.total} episodes, {_hms(wall)} elapsed, waiting for the first episode"
+        self.run.log.say("collect", text)
+        self.run.log.write("collect", event="progress", done=self.done, total=self.total, wall_s=round(wall, 1),
+                           eta_s=None if eta is None else round(eta, 1), episodes_per_min=round(rate, 2),
+                           expert_success=round(self.ok / self.done, 4) if self.done else None,
+                           agent_decisions=self.rows, workers=self.workers)
+
+
+def run_collection_jobs(run: Run, jobs: Sequence[dict], every_s: float = 60.0) -> List[dict]:
+    """Run :func:`_collect_one` on ``jobs``, in job order, in ``run.workers`` spawned processes (or here).
+
+    A job that raises stops the collection with its exception, and a worker
+    that dies stops it with ``BrokenProcessPool``; neither leaves the run
+    waiting. Results come back in job order whatever the order of completion.
+    """
+    n = len(jobs)
+    workers = min(run.workers, n)
+    results: List[Optional[dict]] = [None] * n
+    prog = CollectProgress(run, n, workers if workers > 1 else 1, every_s)
+    run.log.say("collect", f"{n} expert episodes on " +
+                (f"{workers} worker processes" if workers > 1 else "the main process"))
+    if workers <= 1:
+        for i, job in enumerate(jobs):
+            results[i] = _collect_one(job)
+            prog.add(results[i]["meta"])
+            prog.maybe_log()
+        return results
+    ex = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"),
+                             initializer=_collect_worker_init)
+    try:
+        pending = {ex.submit(_collect_one, job): i for i, job in enumerate(jobs)}
+        while pending:
+            finished, _ = wait(pending, timeout=prog.timeout(), return_when=FIRST_COMPLETED)
+            for fut in finished:
+                i = pending.pop(fut)
+                results[i] = fut.result()          # re-raises the job's exception or BrokenProcessPool
+                prog.add(results[i]["meta"])
+            prog.maybe_log()
+    except BaseException:
+        ex.shutdown(wait=True, cancel_futures=True)        # waits only for the jobs already running
+        raise
+    ex.shutdown(wait=True)
+    return results
 
 
 def collect_expert(run: Run, H: int) -> dict:
@@ -433,14 +560,8 @@ def collect_expert(run: Run, H: int) -> dict:
     for j in jobs:
         j.update(H=H, t_max=P.t_max, f_dec=P.f_dec, v_h=P.v_h)
     t0 = time.time()
-    if run.workers > 1 and len(jobs) > 1:
-        with mp.get_context("spawn").Pool(min(run.workers, len(jobs))) as pool:
-            results = pool.map(_collect_one, jobs, chunksize=1)
-    else:
-        threads = torch.get_num_threads()
-        results = [_collect_one(j) for j in jobs]
-        torch.set_num_threads(threads)
-    eps = [Episode(**r["episode"]) for r in results if r["episode"] is not None]
+    results = run_collection_jobs(run, jobs)
+    eps = [_episode_from_numpy(r["episode"]) for r in results if r["episode"] is not None]
     metas = [r["meta"] for r in results]
     if not eps:
         raise RuntimeError("expert collection produced no episode")
@@ -449,6 +570,7 @@ def collect_expert(run: Run, H: int) -> dict:
     agree = sum(m["label_u_g"] == m["u_g"] for m in ok) / max(1, len(ok))
     sides = [sum(m["u_g"] == u for m in ok) for u in (0, 1)]
     info = {"episodes": len(eps), "rows": int(sum(e.T * e.N for e in eps)), "wall_s": round(time.time() - t0, 1),
+            "workers": min(run.workers, len(jobs)),
             "expert_success_rate": sum(m["success"] for m in metas) / len(metas),
             "handedness_label_agreement": agree, "episodes_per_side": sides,
             "team_sizes": sorted({m["n_agents"] for m in metas}), "winds": sorted({m["wind"] for m in metas})}
