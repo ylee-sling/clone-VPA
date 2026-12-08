@@ -22,12 +22,12 @@ from __future__ import annotations
 
 import argparse
 import random
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
-from ..envs import (AntipodalCrossing, CrossingConfig, CrossingRunner, ExpertChunkPolicy, LearnedChunkPolicy,
-                    LearnedMaster)
+from ..envs import (AntipodalCrossing, CrossingConfig, CrossingRunner, EpisodeResult, ExpertChunkPolicy,
+                    LearnedChunkPolicy, LearnedMaster)
 from ..models import HashedTextEmbedder
 from ..safety.executor import ExecutorConfig
 from .common import add_common_args, episodes_from_args, freeze, pick_device, save_checkpoint, seed_all, team_batch
@@ -54,16 +54,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 @torch.no_grad()
 def rollout(clone, master, *, n_agents: int, wind: str, seed: int, beta: float, T_max: float, f_dec: float,
-            text: str) -> Episode:
-    """One closed-loop team rollout with expert mixing ``beta``; returns the relabelled episode."""
+            text: str, stage_a: bool = False, backend: Optional[str] = None, angle_jitter_deg: float = 4.0,
+            v_h: float = 5.0) -> Tuple[Optional[Episode], EpisodeResult]:
+    """One closed-loop team rollout with expert mixing ``beta``; returns the relabelled episode and the result.
+
+    The team flies behind the full runtime: latent bus, safety channel, the
+    executor with Stage B and the fallback and, with ``stage_a``, Stage-A
+    guidance of every clone decision (``backend`` selects the projection
+    backend, see :func:`cma_vpa.safety.degg_flow.resolve_backend`). The barrier
+    acts on the rollout only; the returned labels are the expert's.
+    """
     cfg = clone.cfg
-    env = AntipodalCrossing(CrossingConfig(n_agents=n_agents, wind=wind, T_max=T_max, seed=seed,
-                                           image_size=cfg.image_size, angle_jitter_deg=4.0))
+    env = AntipodalCrossing(CrossingConfig(n_agents=n_agents, wind=wind, T_max=T_max, seed=seed, v_h=v_h,
+                                           image_size=cfg.image_size, angle_jitter_deg=angle_jitter_deg))
     g = torch.Generator().manual_seed(seed)
     c_text = HashedTextEmbedder(cfg.text_dim)(text).to(clone.mu_z.device)
     clone.reset_mission(c_text, milestone_frames=env.milestone_frames(cfg.image_size).to(clone.mu_z.device))
     lm = LearnedMaster(master, clone.rvq, clone.c_tilde, clone.tracker.active(clone.milestones), generator=g)
-    pol = LearnedChunkPolicy(env, clone, generator=g)
+    pol = LearnedChunkPolicy(env, clone, stage_a=stage_a, generator=g, backend=backend)
     expert = ExpertChunkPolicy(env, H=cfg.horizon, mode_source="master")
     runner = CrossingRunner(env, pol, lm, f_dec=f_dec, record_every=1, generator=g, expert_mix=beta,
                             expert_policy=expert,
@@ -72,6 +80,8 @@ def rollout(clone, master, *, n_agents: int, wind: str, seed: int, beta: float, 
     ep = episode_from_records(res.records, env, f_dec, text)
     if ep is not None and lm.u_g is not None:
         ep.u_g = int(lm.u_g[0])                    # the mode that was broadcast (and relabelled with)
+    res.stage_a = dict(pol.stage_a_stats)
+    res.timing = {k: (sum(v) / len(v) if v else 0.0) for k, v in pol.timing.items()}
     return ep, res
 
 

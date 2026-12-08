@@ -212,7 +212,8 @@ class FlowSolver:
         K = self.K if K is None else K
 
         def velocity(a: Tensor, tau: float) -> Tensor:
-            return self.field(a.to(cond.dtype), tau, cond, kv).to(a.dtype)
+            # the polytope (and the iterate) may live on the CPU in float64 while the field runs on the model device
+            return self.field(a.to(cond), tau, cond, kv).to(a)
 
         return guided_solve(velocity, xi, polytope, K, nu, lam0=lam0, **kw)
 
@@ -239,7 +240,9 @@ class NoisePersistence:
     def draw(self, prim: Tensor, mode: Tensor, generator: Optional[torch.Generator] = None,
              dtype: torch.dtype = torch.float32) -> Tensor:
         B = prim.shape[0]
-        fresh = torch.randn(B, *self.shape, generator=generator, device=prim.device, dtype=dtype)
+        # draw on the generator's device (a CPU generator stays reproducible when the clones run on a GPU)
+        src = prim.device if generator is None else generator.device
+        fresh = torch.randn(B, *self.shape, generator=generator, device=src, dtype=dtype).to(prim.device)
         if self.xi is None:
             redraw = torch.ones(B, dtype=torch.bool, device=prim.device)
         else:

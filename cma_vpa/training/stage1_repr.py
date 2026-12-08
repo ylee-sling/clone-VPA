@@ -32,6 +32,7 @@ from typing import Dict, List, Optional
 
 import torch
 
+from ..envs import PROPRIO_STD_FLOOR, proprio_scale
 from ..models import CloneConfig, EMATarget, latent_scale, momentum_schedule
 from .common import (add_common_args, assert_finite, build_clone, episodes_from_args, freeze, pick_device,
                      save_checkpoint, seed_all, team_batch, trainable)
@@ -53,6 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ema-end", type=float, default=1.0)
     ap.add_argument("--no-bootstrap", action="store_true", help="disable per-head bootstrap weights")
     ap.add_argument("--stats-teams", type=int, default=64, help="team snapshots for the frozen statistics")
+    ap.add_argument("--no-sd-floor", action="store_true",
+                    help="do not bound sigma_S below (PROPRIO_STD_FLOOR); only a 1e-3 numerical guard")
     ap.set_defaults(out="checkpoints/stage1.pt")
     return ap
 
@@ -103,8 +106,8 @@ def run(args, episodes: Optional[List] = None) -> Dict:
         gamma = latent_scale(Z, args.eps_v)
         mu_z = Z.mean(0)
         mu_s = S.mean(0)
-        sd_s = S.std(0).clamp(min=1e-3)
-        sd_s = torch.where(S.std(0) < 1e-6, torch.ones_like(sd_s), sd_s)     # constant channels: leave unscaled
+        # floored scale (constant channels unscaled): see cma_vpa.envs.PROPRIO_STD_FLOOR
+        sd_s = proprio_scale(S, None if args.no_sd_floor else PROPRIO_STD_FLOOR).to(mu_s)
     clone.calibrate(gamma, mu_z, mu_s, sd_s)
     ckpt = save_checkpoint(args.out, stage=1, config=asdict(cfg), clone=clone.state_dict(),
                            ema_encoder=ema.module.state_dict(),

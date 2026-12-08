@@ -431,9 +431,9 @@ class ClonePolicy(nn.Module):
             if polytope is None:
                 A = self.solver.sample(e_t, kv, xi)                                    # 4 .. K + 3
             else:
-                guided = self.solver.guided_sample(e_t, kv, xi.to(polytope.G.dtype), polytope,
+                guided = self.solver.guided_sample(e_t, kv, xi.to(polytope.h), polytope,
                                                    lam0=lam0, **(guidance_kw or {}))
-                A = guided.A.to(z_t.dtype)
+                A = guided.A.to(z_t)
         finally:
             for h in handles:
                 h.remove()

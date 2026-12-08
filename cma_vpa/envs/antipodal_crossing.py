@@ -56,11 +56,19 @@ from .render import render_rgbd
 
 __all__ = [
     "CrossingConfig", "AntipodalCrossing", "ExpertChunkPolicy", "LearnedChunkPolicy", "ModeMaster",
-    "LearnedMaster", "CrossingRunner", "EpisodeResult", "proprio_state", "V_SCALE", "YAW_RATE_SCALE",
+    "LearnedMaster", "CrossingRunner", "EpisodeResult", "proprio_state", "normalize_setpoint", "V_SCALE",
+    "YAW_RATE_SCALE", "PROPRIO_STD_FLOOR", "proprio_scale",
 ]
 
 V_SCALE = 8.0           # chunk normalization of velocities [m/s] (= v_bar)
 YAW_RATE_SCALE = 1.0    # chunk normalization of the yaw rate [rad/s]
+
+#: Lower bounds of the proprioception scales ``sigma_S`` (slots of :func:`proprio_state`): 0.1 for the
+#: unit-scaled channels (0.8 m/s for velocities and setpoints) and 0.5 m for the altitude error. The
+#: privileged expert barely excites some channels (vertical speed, altitude error, lateral speed of a
+#: two-vehicle crossing), so their sample standard deviations are 1e-3 or less; dividing by them turns
+#: a centimetre of closed-loop drift into an input of tens of standard deviations.
+PROPRIO_STD_FLOOR = (0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.5, 0.1, 0.1, 0.1, 0.1, 0.1)
 
 
 @dataclass
@@ -88,6 +96,30 @@ def proprio_state(v_heading: Tensor, a_bar: Tensor, dz: Tensor, yaw: Tensor, sig
     return torch.cat([v_heading / V_SCALE, a_bar, dz.unsqueeze(-1), torch.sin(yaw).unsqueeze(-1),
                       torch.cos(yaw).unsqueeze(-1), sigma_bar.unsqueeze(-1),
                       ((f & 2) != 0).float().unsqueeze(-1), ((f & 1) != 0).float().unsqueeze(-1)], -1).float()
+
+
+def proprio_scale(S: Tensor, floor: Optional[Sequence[float]] = PROPRIO_STD_FLOOR) -> Tensor:
+    """Frozen proprioception scale ``sigma_S (13,)`` of samples ``S (n, 13)``.
+
+    Sample standard deviation (FP64), bounded below by ``floor`` per channel;
+    constant channels (flags, the ``sigma_bar`` slot of expert data) are left
+    unscaled (``sigma_S = 1``). ``floor=None`` keeps only a numerical guard of ``1e-3``.
+    """
+    sd = S.double().std(0)
+    lo = torch.full_like(sd, 1e-3) if floor is None else torch.as_tensor(floor, dtype=sd.dtype, device=sd.device)
+    return torch.where(sd < 1e-6, torch.ones_like(sd), torch.maximum(sd, lo)).float()
+
+
+def normalize_setpoint(setpoint: Tensor, yaw: Tensor) -> Tensor:
+    """Dispatched setpoint ``(N, 4)`` (world velocity, yaw rate) in chunk coordinates: ``a_bar_t`` of Eq. (14).
+
+    The same map is applied to the executor's last setpoint when expert data
+    are recorded and when a trained clone decides, so that ``a_bar`` means the
+    same thing in training and in closed loop.
+    """
+    cm = ChunkMap.from_yaw(yaw, scale=V_SCALE)
+    vel = cm.to_normalized(setpoint[:, None, :3].to(torch.float64))[:, 0]
+    return torch.cat([vel, setpoint[:, 3:4] / YAW_RATE_SCALE], -1).float().clamp(-1, 1)
 
 
 class AntipodalCrossing:
@@ -205,20 +237,24 @@ class LearnedMaster:
         self.resample_every = resample_every
         self.n_cycles = 0
         self.u_g: Optional[Tensor] = None
+        self.n_present: List[int] = []           # agents heard per cycle
+        if hasattr(planner, "reset_mission"):
+            planner.reset_mission()              # a planner reused across missions starts with a clean sequence state
 
     @torch.no_grad()
     def cycle(self, uplinks: Sequence[bytes], now: float, agent_ids: Sequence[int],
               milestones: Sequence[int]) -> List[bytes]:
         dec = self.planner.decode_uplinks(uplinks, agent_ids, self.rvq)
-        x_hat = dec["x_hat"][None].to(self.c_tilde.dtype)
+        ref = self.c_tilde                                        # device and dtype of the planner
+        self.n_present.append(int(dec["present"].sum()))
+        x_hat = dec["x_hat"][None].to(ref)
+        sigma, present = dec["sigma"][None].to(ref), dec["present"][None].to(ref.device)
         resample = self.u_g is None or (self.resample_every and self.n_cycles % self.resample_every == 0)
         if resample:
-            out = self.planner(x_hat, dec["sigma"][None], dec["present"][None], self.c_tilde[:1],
-                               self.z_goal[None], generator=self.g)
+            out = self.planner(x_hat, sigma, present, self.c_tilde[:1], self.z_goal[None], generator=self.g)
             self.u_g = out.u_g
         else:
-            out = self.planner(x_hat, dec["sigma"][None], dec["present"][None], self.c_tilde[:1],
-                               self.z_goal[None], u_g=self.u_g)
+            out = self.planner(x_hat, sigma, present, self.c_tilde[:1], self.z_goal[None], u_g=self.u_g)
         out.codes = self.rvq.encode(out.plan)
         self.n_cycles += 1
         return self.planner.downlinks(out, agent_ids, now, torch.as_tensor(milestones), self.validity_s,
@@ -281,33 +317,81 @@ class ExpertChunkPolicy:
 
 
 class LearnedChunkPolicy:
-    """Neural clones on rendered frames (DECIDE), optionally with Stage-A guidance."""
+    """Neural clones on rendered frames (DECIDE), optionally with Stage-A guidance.
+
+    The clones may run on any device; frames, proprioception and goal offsets
+    are moved there, and the chunk comes back on the CPU in float64 for the
+    executor. ``P_t`` is built on the CPU (sparse rows only) and the ``K``
+    projections run in the native kernel when it is available (``backend``).
+
+    ``mode_source`` selects where the master mode tokens ``u_M^i`` come from:
+
+    * ``"master"`` - the downlinks of the master (the default);
+    * ``"independent"`` - every clone draws its own token from ``{0, 1}`` once per
+      mission and no downlink is used, so the plan is the null plan: independent
+      per-agent mode sampling (Proposition 7(b), ablation A7);
+    * ``"fixed"`` - all clones keep token 0 and the null plan (a fixed chiral convention).
+
+    ``nu`` overrides the guidance schedule (``[0] * K`` is baseline V0 computed
+    through GUIDEDSOLVE; ``stage_a=False`` gives the same chunks without building ``P_t``).
+    Per-decision wall times are appended to :attr:`timing` [ms].
+    """
+
+    MODE_SOURCES = ("master", "independent", "fixed")
 
     def __init__(self, env: AntipodalCrossing, clone, stage_a: bool = False,
-                 generator: Optional[torch.Generator] = None, executor: Optional[Executor] = None):
+                 generator: Optional[torch.Generator] = None, executor: Optional[Executor] = None,
+                 backend: Optional[str] = None, nu: Optional[Sequence[float]] = None,
+                 mode_source: str = "master"):
+        if mode_source not in self.MODE_SOURCES:
+            raise ValueError(f"mode_source must be one of {self.MODE_SOURCES}")
         self.env, self.clone, self.stage_a, self.g = env, clone, stage_a, generator
         self.executor = executor
+        self.backend, self.nu, self.mode_source = backend, nu, mode_source
         self.prev_V: Optional[Tensor] = None
         self.prev_stamp = 0.0
         self.lam: Optional[Tensor] = None
         self.n_decisions = 0
+        self.timing: Dict[str, list] = {"decide_ms": [], "render_ms": [], "network_ms": [], "build_ms": [],
+                                        "qp_ms": [], "qp_clone_ms": []}
+        self.stage_a_stats = {"decisions": 0, "guided": 0, "unguided": 0, "native_fallbacks": 0,
+                              "native_infeasible": 0, "backend": None}
+        if mode_source == "independent" and getattr(clone, "B", 0):
+            self.set_independent_modes()
+
+    @property
+    def device(self) -> torch.device:
+        return self.clone.mu_z.device
+
+    def set_independent_modes(self) -> Tensor:
+        """Draw one mode token per clone from ``{0, 1}`` (call after ``clone.reset_mission``)."""
+        modes = torch.randint(0, 2, (self.clone.B,), generator=self.g)
+        self.clone.u_M = modes.to(self.clone.u_M)
+        return modes
 
     def on_downlink(self, msgs: Sequence[bytes], now: float) -> None:
-        self.clone.on_downlink(msgs, now)
+        if self.mode_source == "master":
+            self.clone.on_downlink(msgs, now)
 
     def uplinks(self, now: float, flags: Tensor) -> List[bytes]:
         return self.clone.uplinks(now, flags)
 
     def decide(self, now: float, nbrs: Optional[NeighborTable] = None) -> Dict[str, Tensor]:
         env, clone = self.env, self.clone
-        cfg = clone.cfg
-        frames = env.render(cfg.image_size)
+        cfg, dev = clone.cfg, self.device
+        t0 = time.perf_counter()
+        frames = env.render(cfg.image_size).to(dev)
+        t1 = time.perf_counter()
         flags = self.executor.flags if self.executor is not None else torch.zeros(env.cfg.n_agents, dtype=torch.uint8)
+        if self.executor is not None:
+            # a_bar_t is the setpoint the executor dispatched last (Eq. 14), exactly as it is recorded in the data
+            clone.set_dispatched(normalize_setpoint(self.executor.last_setpoint, env.yaw).to(dev))
         sb = clone.filter.sigma_bar if clone.filter.sigma_bar is not None else torch.zeros(env.cfg.n_agents)
-        s_t = proprio_state(env.v_heading().float(), clone.a_bar.float(),
-                            (env.sim.p[:, 2] - env.goals[:, 2]).float(), env.yaw.float(), sb.float(), flags)
-        poly = None
+        s_t = proprio_state(env.v_heading().float(), clone.a_bar.float().cpu(),
+                            (env.sim.p[:, 2] - env.goals[:, 2]).float(), env.yaw.float(), sb.float().cpu(), flags)
+        poly, build_ms = None, 0.0
         if self.stage_a and nbrs is not None:
+            tb = time.perf_counter()
             cm = env.chunk_map()
             V_ref = (shift_reference(self.prev_V, (now - self.prev_stamp) / env.safety.T_c)
                      if self.prev_V is not None else env.sim.v.unsqueeze(1).expand(-1, cfg.horizon, -1).clone())
@@ -316,16 +400,44 @@ class LearnedChunkPolicy:
             D = self.executor.radius.unsqueeze(-1) + nbrs.radius if self.executor is not None else \
                 torch.full(nbrs.present.shape, env.safety.D_nominal, dtype=torch.float64)
             poly = build_stage_a_polytope(env.sim.p, env.sim.v, V_ref, p_j, nbrs.vel, cm, D=D,
-                                          heard=nbrs.present, cfg=env.safety)
-        out = clone.decide(frames, s_t, env.rel_goal_heading().float(), now, polytope=poly, lam0=self.lam,
-                           generator=self.g)
+                                          heard=nbrs.present, cfg=env.safety, dense=False)
+            build_ms = (time.perf_counter() - tb) * 1e3
+        kw = {}
+        if poly is not None:
+            kw = {"backend": self.backend}
+            if self.nu is not None:
+                kw["nu"] = list(self.nu)
+        t2 = time.perf_counter()
+        out = clone.decide(frames, s_t.to(dev), env.rel_goal_heading().float().to(dev), now, polytope=poly,
+                           lam0=self.lam, generator=self.g, guidance_kw=kw or None)
+        t3 = time.perf_counter()
+        qp_ms = 0.0
         if out.guided is not None:
-            self.lam = out.guided.lam
-        A = out.chunk.to(torch.float64)
+            gd = out.guided
+            self.lam = gd.lam
+            qp_ms = gd.qp_ms
+            st = self.stage_a_stats
+            st["decisions"] += 1
+            st["guided"] += int(gd.guided.sum())
+            st["unguided"] += int((~gd.guided).sum())
+            st["native_fallbacks"] += gd.native_fallbacks
+            st["native_infeasible"] += gd.native_infeasible
+            st["backend"] = gd.backend
+            if gd.qp_element_ms is not None:
+                self.timing["qp_clone_ms"].extend(gd.qp_element_ms.tolist())
+        A = out.chunk.to(device="cpu", dtype=torch.float64)
         self.prev_V = env.chunk_map().to_world(A[..., :3])
         self.prev_stamp = now
         self.n_decisions += 1
-        return {"A": A, "H_val": out.H_val, "sigma_bar": out.sigma_bar.to(torch.float64), "prim": out.primitive}
+        t4 = time.perf_counter()
+        tm = self.timing
+        tm["render_ms"].append((t1 - t0) * 1e3)
+        tm["build_ms"].append(build_ms)
+        tm["qp_ms"].append(qp_ms)
+        tm["network_ms"].append((t3 - t2) * 1e3 - qp_ms)
+        tm["decide_ms"].append((t4 - t0) * 1e3)
+        return {"A": A, "H_val": out.H_val.cpu(), "sigma_bar": out.sigma_bar.to(device="cpu", dtype=torch.float64),
+                "prim": out.primitive.cpu()}
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +462,8 @@ class EpisodeResult:
     wall_time: float
     trajectory: Optional[Tensor] = None
     records: List[dict] = field(default_factory=list)
+    stage_a: Optional[dict] = None      # Stage-A counters of a learned policy (guided / unguided / fallbacks)
+    timing: Optional[dict] = None       # mean per-decision wall times of a learned policy [ms]
 
 
 class CrossingRunner:

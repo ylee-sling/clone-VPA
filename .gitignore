@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 SLING AI Inc.
+
 # Python bytecode and builds
 __pycache__/
 *.py[cod]
@@ -33,6 +36,9 @@ wandb/
 *.ckpt
 *.safetensors
 *.npz
+*.npy
+*.log
+nohup.out
 
 # release archives
 *.zip

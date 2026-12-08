@@ -214,8 +214,10 @@ class ResidualVQ(nn.Module):
         K = self.codebook_size
         r = x.clone()
         for b in range(self.n_stages):
-            idx = torch.randint(0, n, (K - 1,), generator=generator, device=x.device) if n < K - 1 else \
-                torch.randperm(n, generator=generator, device=x.device)[:K - 1]
+            # indices are drawn on the generator's device (a CPU generator works for data on a GPU)
+            src = x.device if generator is None else generator.device
+            idx = (torch.randint(0, n, (K - 1,), generator=generator, device=src) if n < K - 1 else
+                   torch.randperm(n, generator=generator, device=src)[:K - 1]).to(x.device)
             C = r[idx].clone()
             for _ in range(iters):
                 full = torch.cat([torch.zeros_like(C[:1]), C], 0)
@@ -247,7 +249,8 @@ class ResidualVQ(nn.Module):
         for b in range(self.n_stages):
             dead = (self.usage[b, 1:] < threshold).nonzero(as_tuple=True)[0]
             if dead.numel() > 0 and r.shape[0] > 0:
-                src = torch.randint(0, r.shape[0], (dead.numel(),), generator=generator, device=x.device)
+                src = torch.randint(0, r.shape[0], (dead.numel(),), generator=generator,
+                                    device=x.device if generator is None else generator.device).to(x.device)
                 self.codebook_free.data[b, dead] = r[src]
                 self.usage[b, dead + 1] = 1.0
                 restarted += dead.numel()

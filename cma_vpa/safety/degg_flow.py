@@ -51,25 +51,48 @@ Every row touches at most two consecutive knots, so rows of the same kind and
 slot at knots of equal parity never interact; :func:`build_stage_a_polytope`
 returns this partition, which turns Hildreth's ``O(H (N_c + 18))`` row updates
 per sweep into ``2 N_c + 24`` vectorized group updates with identical iterates.
+
+Backends of the projection
+--------------------------
+:func:`guided_solve` runs the ``K`` projections either in eager PyTorch
+(:func:`cma_vpa.safety.qp_solvers.hildreth`) or in the native C kernel of
+:mod:`cma_vpa.safety.native_qp`, which uses the same structure as sparse rows
+(``<= 6`` nonzeros each, :attr:`Polyhedron.sparse`). ``backend="auto"`` (the
+default, also settable through ``CMA_VPA_STAGE_A=auto|native|torch``) picks the
+native kernel when it could be built and the problem is supported (CPU,
+identity or diagonal ``W``), and PyTorch otherwise. The two backends run the
+same algorithm: identical Hildreth sweeps at the intermediate Euler steps and
+the exact, KKT-certified projection at the last one, where any element that the
+native kernel cannot certify is solved again by the PyTorch solver.
+:func:`build_stage_a_polytope` with ``dense=False`` skips the dense ``G``
+altogether (it is materialized on demand by :meth:`Polyhedron.dense`).
 """
 
 from __future__ import annotations
 
+import functools
+import os
+import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 from torch import Tensor
 
+from . import native_qp
 from .margins import ShareSet, reciprocal_shares
+from .native_qp import SparseRows
 from .params import DEFAULT_PARAMS, SafetyParams
-from .qp_solvers import hildreth
+from .qp_solvers import HildrethResult, hildreth
 
 __all__ = [
     "ChunkMap",
     "Polyhedron",
     "StageAPolytope",
     "GuidedSolveResult",
+    "SparseRows",
+    "resolve_backend",
     "constant_velocity_reference",
     "shift_reference",
     "integrate_positions",
@@ -134,18 +157,42 @@ class Polyhedron:
 
     ``row_mask`` disables rows, ``groups`` is an optional partition into
     non-interacting rows (see :func:`cma_vpa.safety.qp_solvers.hildreth`),
-    ``W_inv`` the inverse projection weight (``None`` = identity).
+    ``W_inv`` the inverse projection weight (``None`` = identity). ``sparse``
+    holds the same rows in shared-pattern CSR form for the native backend; at
+    least one of ``G`` and ``sparse`` is set, and each is derived from the
+    other on demand (:meth:`dense`, :meth:`rows`).
     """
 
-    G: Tensor
+    G: Optional[Tensor]
     h: Tensor
     row_mask: Optional[Tensor] = None
     groups: Optional[Tuple[Tuple[int, ...], ...]] = None
     W_inv: Optional[Tensor] = None
+    sparse: Optional[SparseRows] = None
+
+    def dense(self) -> Tensor:
+        """Dense ``G (B, m, n)`` (materialized from the sparse rows if necessary)."""
+        if self.G is None:
+            if self.sparse is None:
+                raise ValueError("the polyhedron has neither dense nor sparse rows")
+            self.G = self.sparse.to_dense()
+        return self.G
+
+    def rows(self) -> SparseRows:
+        """Sparse rows (extracted from the dense ``G`` once and cached)."""
+        if self.sparse is None:
+            self.sparse = SparseRows.from_dense(self.dense(), self.groups)
+        return self.sparse
+
+    def matvec(self, x: Tensor) -> Tensor:
+        """``G x`` for ``x (B, n)``."""
+        if self.G is not None:
+            return (self.G @ x.unsqueeze(-1)).squeeze(-1)
+        return self.rows().matvec(x)
 
     def residual(self, x: Tensor) -> Tensor:
         """``(G x - h)_+`` on unmasked rows, ``(B, m)``."""
-        r = torch.clamp((self.G @ x.unsqueeze(-1)).squeeze(-1) - self.h, min=0.0)
+        r = torch.clamp(self.matvec(x) - self.h, min=0.0)
         if self.row_mask is not None:
             r = torch.where(self.row_mask, r, torch.zeros_like(r))
         return r
@@ -230,13 +277,41 @@ def _stage_a_groups(H: int, N: int, include_chunk_box: bool) -> Tuple[Tuple[int,
     return tuple(g for g in groups if g)
 
 
+@functools.lru_cache(maxsize=64)
+def _stage_a_pattern(H: int, N: int, include_chunk_box: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Shared CSR pattern ``(indptr, indices)`` and sweep order of ``P_t`` (variables ``3 k + c``).
+
+    Share and acceleration rows of knot ``k`` occupy columns ``3k .. 3k + 5`` (knots ``k`` and
+    ``k + 1``), speed rows columns ``3k .. 3k + 2`` and chunk-box rows the single column of their axis.
+    """
+    cols: List[np.ndarray] = []
+    two = np.arange(6, dtype=np.int32)
+    one = np.arange(3, dtype=np.int32)
+    for k in range(H - 1):
+        cols.extend([3 * k + two] * N)
+    for k in range(H - 1):
+        cols.extend([3 * k + two] * 6)
+    for k in range(H):
+        cols.extend([3 * k + one] * 6)
+    if include_chunk_box:
+        for k in range(H):
+            cols.extend(np.array([3 * k + a], dtype=np.int32) for a in _SLOT_AXIS)
+    counts = np.array([c.shape[0] for c in cols], dtype=np.int64)
+    indptr = np.zeros(len(cols) + 1, dtype=np.int32)
+    indptr[1:] = np.cumsum(counts)
+    indices = np.concatenate(cols).astype(np.int32) if cols else np.zeros(0, dtype=np.int32)
+    order = native_qp.order_from_groups(_stage_a_groups(H, N, include_chunk_box), len(cols))
+    return indptr, indices, order
+
+
 def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos: Tensor,
                            nbr_vel: Tensor, chunk_map: ChunkMap, *,
                            D: Union[Tensor, float] = DEFAULT_PARAMS.D_nominal,
                            heard: Optional[Tensor] = None, cfg: SafetyParams = DEFAULT_PARAMS,
                            v_inf: Optional[float] = None, u_inf: Optional[float] = None,
                            include_chunk_box: bool = True, W_trans: Optional[Tensor] = None,
-                           e_p: Optional[float] = None, e_v: Optional[float] = None) -> StageAPolytope:
+                           e_p: Optional[float] = None, e_v: Optional[float] = None,
+                           dense: bool = True) -> StageAPolytope:
     """Construct ``P_t = {a : G a <= h}`` for one decision of every agent in the batch.
 
     Parameters
@@ -266,6 +341,11 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
         translational channels (default identity).
     e_p, e_v:
         Estimation bounds passed to :func:`reciprocal_shares`.
+    dense:
+        Also assemble the dense ``G (B, m, 3H)``. The sparse rows
+        (:attr:`Polyhedron.sparse`, used by the native backend) are always
+        built; with ``dense=False`` the dense matrix is skipped and only
+        materialized if something asks for it (:meth:`Polyhedron.dense`).
     """
     dt_, dev = p_hat.dtype, p_hat.device
     B, H = V_ref.shape[0], V_ref.shape[-2]
@@ -292,34 +372,47 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
     g = torch.where(share_on.unsqueeze(-1), S.g, torch.zeros_like(S.g))
     zeta = torch.where(share_on, S.zeta, torch.zeros_like(S.zeta))
 
-    # -- rows in world-velocity coordinates V (H, 3) ---------------------------
-    eyeH = torch.eye(H, dtype=dt_, device=dev)
-    diff = eyeH[:-1] - eyeH[1:]                         # row k: V_k - V_{k+1}
-    G_share = torch.einsum("kh,bkjl->bkjhl", diff, g).reshape(B, (H - 1) * N, H, 3)
-    h_share = (-Dt * zeta).reshape(B, (H - 1) * N)
-
     sign = torch.tensor(_SLOT_SIGN, dtype=dt_, device=dev)
     axis = torch.eye(3, dtype=dt_, device=dev)[list(_SLOT_AXIS)]                # (6, 3)
     slot = sign.unsqueeze(-1) * axis                                            # (6, 3)
-    G_acc = torch.einsum("kh,sl->kshl", -diff, slot).reshape(1, (H - 1) * 6, H, 3).expand(B, -1, -1, -1)
-    h_acc = torch.full((B, (H - 1) * 6), Dt * u_inf, dtype=dt_, device=dev)
-    G_spd = torch.einsum("kh,sl->kshl", eyeH, slot).reshape(1, H * 6, H, 3).expand(B, -1, -1, -1)
-    h_spd = torch.full((B, H * 6), v_inf, dtype=dt_, device=dev)
-
-    G_w = torch.cat([G_share, G_acc, G_spd], dim=1)                             # (B, m_w, H, 3)
-    h_w = torch.cat([h_share, h_acc, h_spd], dim=1)
-    # pull back through V = M a + c
-    G_n = torch.einsum("bmhi,bij->bmhj", G_w, chunk_map.M)
-    h_n = h_w - torch.einsum("bmhi,bi->bm", G_w, chunk_map.c_world)
-    G_list, h_list = [G_n.reshape(B, -1, 3 * H)], [h_n]
-    if include_chunk_box:
-        G_box = torch.einsum("kh,sl->kshl", eyeH, slot).reshape(1, H * 6, 3 * H).expand(B, -1, -1)
-        G_list.append(G_box)
-        h_list.append(torch.ones(B, H * 6, dtype=dt_, device=dev))
-    G = torch.cat(G_list, dim=1)
-    h = torch.cat(h_list, dim=1)
-    m = G.shape[1]
     nS, nA, nV = (H - 1) * N, (H - 1) * 6, H * 6
+    m = nS + nA + nV + (H * 6 if include_chunk_box else 0)
+    M_map, c_world = chunk_map.M, chunk_map.c_world
+
+    # -- sparse rows in normalized chunk coordinates (pull-back through V = M a + c) ----
+    # share (k, j):   -g . (V_{k+1} - V_k) <= -Dt zeta        -> [ g M, -g M ] on knots (k, k + 1)
+    # accel (k, s):    slot_s . (V_{k+1} - V_k) <= Dt u_inf     -> [-slot_s M, slot_s M]
+    # speed (k, s):    slot_s . V_k <= v_inf                    -> slot_s M,  h = v_inf - slot_s . c
+    # chunk box:       +- a_{k, axis} <= 1
+    gM = torch.einsum("bkjl,blc->bkjc", g, M_map)                               # (B, H-1, N, 3)
+    slotM = torch.einsum("sl,blc->bsc", slot, M_map)                            # (B, 6, 3)
+    v_share = torch.cat([gM, -gM], -1).reshape(B, nS * 6)
+    v_acc = torch.cat([-slotM, slotM], -1).reshape(B, 1, 36).expand(B, H - 1, 36).reshape(B, nA * 6)
+    v_spd = slotM.reshape(B, 1, 18).expand(B, H, 18).reshape(B, nV * 3)
+    h_share = (-Dt * zeta).reshape(B, nS)
+    h_acc = torch.full((B, nA), Dt * u_inf, dtype=dt_, device=dev)
+    h_spd = (v_inf - torch.einsum("sl,bl->bs", slot, c_world)).unsqueeze(1).expand(B, H, 6).reshape(B, nV)
+    vals, h_list = [v_share, v_acc, v_spd], [h_share, h_acc, h_spd]
+    if include_chunk_box:
+        vals.append(sign.expand(B, H, 6).reshape(B, H * 6))
+        h_list.append(torch.ones(B, H * 6, dtype=dt_, device=dev))
+    indptr, indices, order = _stage_a_pattern(H, N, include_chunk_box)
+    sparse = SparseRows(indptr, indices, torch.cat(vals, dim=1), 3 * H, order)
+    h = torch.cat(h_list, dim=1)
+
+    G = None
+    if dense:
+        # -- the same rows as a dense matrix, in world-velocity coordinates V (H, 3) first --
+        eyeH = torch.eye(H, dtype=dt_, device=dev)
+        diff = eyeH[:-1] - eyeH[1:]                         # row k: V_k - V_{k+1}
+        G_share = torch.einsum("kh,bkjl->bkjhl", diff, g).reshape(B, nS, H, 3)
+        G_acc = torch.einsum("kh,sl->kshl", -diff, slot).reshape(1, nA, H, 3).expand(B, -1, -1, -1)
+        G_spd = torch.einsum("kh,sl->kshl", eyeH, slot).reshape(1, nV, H, 3).expand(B, -1, -1, -1)
+        G_w = torch.cat([G_share, G_acc, G_spd], dim=1)                         # (B, m_w, H, 3)
+        G_list = [torch.einsum("bmhi,bij->bmhj", G_w, M_map).reshape(B, -1, 3 * H)]
+        if include_chunk_box:
+            G_list.append(torch.einsum("kh,sl->kshl", eyeH, slot).reshape(1, H * 6, 3 * H).expand(B, -1, -1))
+        G = torch.cat(G_list, dim=1)
     row_mask = torch.ones(B, m, dtype=torch.bool, device=dev)
     row_mask[:, :nS] = share_on.reshape(B, nS)
     layout = {"share": (0, nS), "accel": (nS, nS + nA), "speed": (nS + nA, nS + nA + nV)}
@@ -329,7 +422,7 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
     if W_trans is not None:
         W_inv = (1.0 / torch.as_tensor(W_trans, dtype=dt_, device=dev)).expand(B, H, 3).reshape(B, 3 * H)
     return StageAPolytope(G=G, h=h, row_mask=row_mask, groups=_stage_a_groups(H, N, include_chunk_box),
-                          W_inv=W_inv, layout=layout, shares=S, chunk_map=chunk_map, H=H, N=N)
+                          W_inv=W_inv, sparse=sparse, layout=layout, shares=S, chunk_map=chunk_map, H=H, N=N)
 
 
 # ---------------------------------------------------------------------------
@@ -384,12 +477,94 @@ class GuidedSolveResult:
     intervention: Tensor
     endpoints: Tensor
     sweeps: List[int]
+    #: ``"native"`` or ``"torch"`` - the backend that ran the projections
+    backend: str = "torch"
+    #: wall time of the ``K`` projections [ms] (whole batch) and, for the native
+    #: backend, the time spent inside the kernel per batch element [ms], ``(B,)``
+    qp_ms: float = 0.0
+    qp_element_ms: Optional[Tensor] = None
+    #: batch elements whose final projection the native kernel could not certify
+    #: and that were solved again by the PyTorch solver; elements with an empty ``P_t``
+    native_fallbacks: int = 0
+    native_infeasible: int = 0
+    #: interior-point iterations of the final projection (native backend), ``(B,)``
+    ipm_iters: Optional[Tensor] = None
+
+
+def resolve_backend(backend: Optional[str], polytope: Polyhedron, compile: bool = False) -> str:
+    """``"native"`` or ``"torch"`` for a request ``None | "auto" | "native" | "torch"``.
+
+    ``None`` reads ``CMA_VPA_STAGE_A`` (default ``auto``). ``auto`` selects the
+    native kernel when it is available and supports the problem (CPU tensors,
+    identity or diagonal weight, no ``torch.compile`` request); ``native``
+    raises if it cannot be used.
+    """
+    name = (backend or os.environ.get("CMA_VPA_STAGE_A", "auto")).strip().lower()
+    if name not in ("auto", "native", "torch"):
+        raise ValueError(f"unknown Stage-A backend {name!r}")
+    if name == "torch":
+        return "torch"
+    reason = None
+    W_inv = polytope.W_inv
+    if compile:
+        reason = "compile=True selects the torch.compile sweep kernel"
+    elif polytope.h.device.type != "cpu":
+        reason = f"the polytope lives on {polytope.h.device}"
+    elif W_inv is not None and W_inv.dim() != polytope.h.dim():
+        reason = "the weight W is dense"
+    elif not native_qp.available():
+        reason = native_qp.status().reason
+    if reason is None:
+        return "native"
+    if name == "native":
+        raise RuntimeError(f"Stage-A backend 'native' was requested but cannot be used: {reason}")
+    return "torch"
+
+
+def _native_projection(y: Tensor, polytope: Polyhedron, lam: Optional[Tensor], *, exact: bool, max_sweeps: int,
+                       fallback_sweeps: int, feas_tol: Optional[float]) -> Tuple[HildrethResult, Dict[str, object]]:
+    """One projection in the native kernel, in the layout of :class:`HildrethResult`.
+
+    With ``exact`` the kernel returns certified optima (and certified-empty
+    polyhedra); every other element is passed to the PyTorch solver with the
+    arguments of the PyTorch backend, so the result never depends on a
+    projection that lacks a certificate.
+    """
+    rows = polytope.rows()
+    nr = native_qp.project(rows, y, polytope.h, row_mask=polytope.row_mask, W_inv=polytope.W_inv, lam0=lam,
+                           max_sweeps=0 if exact else max_sweeps, exact=exact, feas_tol=feas_tol)
+    x, lam_out = nr.x, nr.lam
+    feasible, is_exact, max_violation = nr.feasible, nr.exact & nr.feasible, nr.max_violation
+    converged = (nr.converged | is_exact) & feasible
+    sweeps = int(nr.sweeps.max()) if nr.sweeps.numel() else 0
+    n_fb = 0
+    if exact:
+        need = ~(nr.exact | nr.infeasible)
+        n_fb = int(need.sum())
+        if n_fb:
+            i = need.nonzero(as_tuple=True)[0]
+            W_inv = polytope.W_inv
+            ref = hildreth(y[i], polytope.dense()[i], polytope.h[i], W_inv=None if W_inv is None else W_inv.expand_as(y)[i],
+                           lam0=None if lam is None else lam[i],
+                           row_mask=None if polytope.row_mask is None else polytope.row_mask[i],
+                           groups=polytope.groups, max_sweeps=fallback_sweeps, polish=True, polish_during=False,
+                           feas_tol=feas_tol)
+            x, lam_out = x.clone(), lam_out.clone()
+            x[i], lam_out[i] = ref.x, ref.lam
+            feasible, is_exact, converged = feasible.clone(), is_exact.clone(), converged.clone()
+            max_violation = max_violation.clone()
+            feasible[i], is_exact[i], converged[i], max_violation[i] = ref.feasible, ref.exact, ref.converged, ref.max_violation
+            sweeps = max(sweeps, ref.sweeps)
+    hr = HildrethResult(x=x, lam=lam_out, sweeps=sweeps, converged=converged, feasible=feasible,
+                        max_violation=max_violation, exact=is_exact)
+    return hr, {"seconds": nr.seconds, "fallbacks": n_fb, "infeasible": int(nr.infeasible.sum()), "iters": nr.iters}
 
 
 def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K: int,
                  nu: Optional[Sequence[float]] = None, *, n_channels: int = 3, n_sweeps: int = 5,
                  final_sweeps: int = 10, lam0: Optional[Tensor] = None, polish_final: bool = True,
-                 clip: bool = True, compile: bool = False, feas_tol: Optional[float] = None) -> GuidedSolveResult:
+                 clip: bool = True, compile: bool = False, feas_tol: Optional[float] = None,
+                 backend: Optional[str] = None) -> GuidedSolveResult:
     """Real-time guided flow-matching solver (Algorithm 2, ``GUIDEDSOLVE``).
 
     Parameters
@@ -420,7 +595,12 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
     clip:
         Clip the output to ``[-1, 1]`` ("denormalize and clip").
     compile:
-        Use the compiled Hildreth sweep kernel.
+        Use the compiled Hildreth sweep kernel (PyTorch backend).
+    backend:
+        ``"auto"`` (default; ``CMA_VPA_STAGE_A`` overrides), ``"native"`` or
+        ``"torch"``, see :func:`resolve_backend`. Both run the same algorithm;
+        the native kernel is the C implementation of
+        :mod:`cma_vpa.safety.native_qp`.
     """
     if K < 1:
         raise ValueError("K must be >= 1")
@@ -435,6 +615,9 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
     guided = torch.ones(B, dtype=torch.bool, device=xi.device)
     exact = torch.zeros_like(guided)
     W_inv = polytope.W_inv
+    which = resolve_backend(backend, polytope, compile)
+    G_dense = polytope.dense() if which == "torch" else None
+    qp_s, element_s, n_fallback, n_infeasible, ipm_iters = 0.0, None, 0, 0, None
     for k in range(K):
         tau = k / K
         V = velocity_fn(A, tau)                                   # one network evaluation
@@ -442,10 +625,21 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
         endpoints.append(A1)
         y = A1[..., :c].reshape(B, H * c)
         last = k == K - 1
-        hr = hildreth(y, polytope.G, polytope.h, W_inv=W_inv, lam0=lam, row_mask=polytope.row_mask,
-                      groups=polytope.groups, max_sweeps=final_sweeps if last else n_sweeps,
-                      polish=polish_final and last, polish_during=False, compile=compile,
-                      feas_tol=feas_tol)
+        t_qp = time.perf_counter()
+        if which == "native":
+            hr, info = _native_projection(y, polytope, lam, exact=polish_final and last,
+                                          max_sweeps=final_sweeps if last else n_sweeps,
+                                          fallback_sweeps=final_sweeps, feas_tol=feas_tol)
+            element_s = info["seconds"] if element_s is None else element_s + info["seconds"]
+            n_fallback += info["fallbacks"]
+            n_infeasible += info["infeasible"]
+            ipm_iters = info["iters"] if last else ipm_iters
+        else:
+            hr = hildreth(y, G_dense, polytope.h, W_inv=W_inv, lam0=lam, row_mask=polytope.row_mask,
+                          groups=polytope.groups, max_sweeps=final_sweeps if last else n_sweeps,
+                          polish=polish_final and last, polish_during=False, compile=compile,
+                          feas_tol=feas_tol)
+        qp_s += time.perf_counter() - t_qp
         lam = hr.lam
         sweeps.append(hr.sweeps)
         P = hr.x
@@ -468,4 +662,6 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
     terminal_feasible = polytope.contains(x_out, tol=10 * tol)
     return GuidedSolveResult(A=A, lam=lam, terminal_feasible=terminal_feasible, terminal_exact=exact & guided,
                              guided=guided, intervention=torch.stack(interventions),
-                             endpoints=torch.stack(endpoints), sweeps=sweeps)
+                             endpoints=torch.stack(endpoints), sweeps=sweeps, backend=which, qp_ms=1e3 * qp_s,
+                             qp_element_ms=None if element_s is None else 1e3 * element_s,
+                             native_fallbacks=n_fallback, native_infeasible=n_infeasible, ipm_iters=ipm_iters)

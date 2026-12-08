@@ -28,9 +28,8 @@ from typing import List, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
-from ..envs import (V_SCALE, YAW_RATE_SCALE, AntipodalCrossing, CrossingConfig, CrossingRunner,
-                    ExpertChunkPolicy, ModeMaster, handedness_label, local_mode_labels, render_rgbd)
-from ..safety.degg_flow import ChunkMap
+from ..envs import (AntipodalCrossing, CrossingConfig, CrossingRunner, ExpertChunkPolicy, ModeMaster,
+                    handedness_label, local_mode_labels, normalize_setpoint, render_rgbd)
 from ..safety.executor import ExecutorConfig
 
 __all__ = ["Episode", "collect_episodes", "episode_from_records", "rel_goal_batch", "render_frames", "proprio_batch", "save_episodes", "load_episodes",
@@ -68,10 +67,7 @@ class Episode:
         return self.p.shape[1]
 
 
-def _normalize_setpoint(sp: Tensor, yaw: Tensor) -> Tensor:
-    cm = ChunkMap.from_yaw(yaw, scale=V_SCALE)
-    vel = cm.to_normalized(sp[:, None, :3].to(torch.float64))[:, 0]
-    return torch.cat([vel, sp[:, 3:4] / YAW_RATE_SCALE], -1).float().clamp(-1, 1)
+_normalize_setpoint = normalize_setpoint      # one definition for recording and for closed-loop decisions
 
 
 def episode_from_records(records: List[dict], env: AntipodalCrossing, f_dec: float, text: str) -> Optional[Episode]:

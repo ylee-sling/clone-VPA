@@ -51,6 +51,15 @@ Everything runs on CPU. On a machine without a GPU, `pip install torch --index-u
 https://download.pytorch.org/whl/cpu` first, as the CI workflow does. The training scripts take `--device auto`,
 which picks CUDA or MPS when available.
 
+Stage A of the safety layer has a small C kernel (`cma_vpa/safety/stage_a_qp.c`). It is compiled on first use
+with the system C compiler (`cc`, `gcc` or `clang`, `-O3`) and loaded through `ctypes`, so it needs a compiler
+(`sudo apt-get install build-essential`) and no extra Python package. Without a compiler, or with
+`CMA_VPA_NATIVE=0`, the PyTorch solver runs instead and nothing else changes.
+
+```bash
+python -m cma_vpa.safety.native_build --build --bench    # compile, report, time one decision against PyTorch
+```
+
 ## Repository layout
 
 ```
@@ -74,7 +83,10 @@ clone-VPA/
 │   │   ├── hocbf.py             Braking-consistent HOCBF (Lemma 8, Eqs. 23-25)
 │   │   ├── margins.py           Reciprocal shares with margins, inactivity certificates, R_com (Lemmas 12-15)
 │   │   ├── qp_solvers.py        Lemma 18 closed form, grouped Hildreth + exact polish, Stage-B routing
-│   │   ├── degg_flow.py         Stage A polytope and GUIDEDSOLVE (Algorithm 2, Lemma 17)
+│   │   ├── degg_flow.py         Stage A polytope and GUIDEDSOLVE (Algorithm 2, Lemma 17), native or PyTorch
+│   │   ├── native_qp.py         Native Stage-A projection: sparse rows, auto-built C kernel (ctypes), fallback
+│   │   ├── stage_a_qp.c         C99 kernel: sparse Hildreth sweeps and the certified exact projection
+│   │   ├── native_build.py      Command line: build and benchmark the kernel
 │   │   ├── fallback.py          Jerk-optimal braking (Eq. 36), Prop. 9 envelope
 │   │   ├── executor.py          100 Hz TICK (Algorithm 1), radius admission, PX4 setpoints
 │   │   └── arm_barrier.py       Remark 1: collision-sphere kinematics, drift bound in e_a, twist-space
@@ -82,6 +94,9 @@ clone-VPA/
 │   ├── training/
 │   │   ├── losses.py            VICReg (Eq. 8), SIGReg, JEPA, CFM (Eq. 17), bus, master and policy losses
 │   │   ├── data.py              Expert-episode collection, storage, rendering, samplers
+│   │   ├── shards.py            Contiguous .npy state shards (RAM or memory-mapped), on-device rendering,
+│   │   │                        frozen-latent cache, team batches
+│   │   ├── pipeline.py          T1 orchestrator: collection, Stages 1-5, precision policy, invariants, bundle
 │   │   ├── common.py            Devices, checkpoints, freezing, team batches
 │   │   ├── stage1_repr.py       Stage 1: JEPA representation, EMA target, frozen gamma_bar* and statistics
 │   │   ├── stage2_bus.py        Stage 2: P_bus (PCA init) and RVQ codebooks (k-means init)
@@ -97,10 +112,13 @@ clone-VPA/
 │       │                        dual-arm simulator (100 Hz, zero-order hold)
 │       └── dual_arm_assembly.py Task T2 with a ManiSkill3-style API, expert, role-order master, runner,
 │                                pd_ee_delta_pose conversion
-├── tests/                       145 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
-├── run_sitl_demo.py             asyncio master / clone / executor loops on a virtual clock (T1 and T2)
+├── tests/                       192 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
+├── run_sitl_demo.py             asyncio master / clone / executor loops on a virtual clock (T1 and T2);
+│                                trained-network evaluation with --checkpoint and --eval-suite t1
+├── run_t1_training.py           one-command T1 training: expert collection and Stages 1-5 (smoke, ncp-l4)
+├── scripts/setup_and_run_ncp_l4.sh  exact commands for an NCP Ubuntu server with one NVIDIA L4
 ├── push_to_github.sh            one-shot publishing script (see "Releasing to GitHub")
-├── .github/workflows/tests.yml  CI: CPU PyTorch on Python 3.10 and 3.12
+├── .github/workflows/tests.yml  CI: CPU PyTorch on Python 3.10 and 3.12, with and without the native kernel
 ├── CITATION.cff                 citation metadata ("Cite this repository" on GitHub)
 ├── LICENSE                      GPL-3.0-only, the license of the single-agent VPA
 └── pyproject.toml
@@ -109,12 +127,17 @@ clone-VPA/
 ## Quick start
 
 ```bash
-python -m pytest                          # 145 tests (144 run, 1 opt-in), about 2 minutes on a 2-core CPU
+python -m pytest                          # 192 tests (191 run, 1 opt-in), about 2 minutes on a 2-core CPU
 
 # Task T1: antipodal crossing
 python run_sitl_demo.py                                   # N_a = 8, wind W1, master joint mode
 python run_sitl_demo.py --mode independent                # every vehicle chooses its passing side alone
 python run_sitl_demo.py --agents 16 --wind W2 --episodes 3
+
+# Task T1 with trained networks (see "Training pipeline")
+python run_t1_training.py --profile smoke --out runs/smoke              # tiny networks, about 1 minute on a CPU
+python run_sitl_demo.py --checkpoint runs/smoke/bundle.pt               # trained master + clones, Stage A + B
+python run_sitl_demo.py --checkpoint runs/smoke/bundle.pt --eval-suite t1 --episodes 2
 
 # Task T2: dual-arm assembly
 python run_sitl_demo.py --task t2                         # "insert the red part first, then the blue part"
@@ -150,8 +173,81 @@ views at the 30 Hz decision rate.
 
 ### Training pipeline (Section 4.8)
 
-Each stage loads the previous checkpoint, freezes what the paper freezes and saves a new checkpoint.
-The barrier never enters a loss; it acts only inside the Stage-5 rollouts.
+#### One command for Task T1
+
+`run_t1_training.py` collects privileged-expert trajectories and runs Stages 1 to 5 with checkpoints, JSON
+metrics and a deployable bundle. `scripts/setup_and_run_ncp_l4.sh` lists the exact commands for a fresh
+Naver Cloud Platform server with one NVIDIA L4 (environment check, kernel build, tests, smoke run, the full
+run under `nohup`, evaluation).
+
+```bash
+python run_t1_training.py --profile smoke  --out runs/smoke
+python run_t1_training.py --profile ncp-l4 --out runs/t1 --data-dir /dev/shm/cma_vpa_t1 --resume
+python run_sitl_demo.py --checkpoint runs/t1/bundle.pt --eval-suite t1 --episodes 20 --with-expert
+```
+
+| | `smoke` | `ncp-l4` |
+|---|---|---|
+| Purpose | wiring, checkpoints, falling losses | a T1 policy on one L4 (24 GB) |
+| Networks | `CloneConfig.tiny()` | Table 3, 18,669,514 parameters (checked before training) |
+| Expert episodes | 6 | 252 = 14 × N_a ∈ {2, 4, 8} × {W0, W1, W2} × {left, right} |
+| Stage 1 | 200 steps, B = 64 (below d + 1, with a warning) | 20,000 steps, B = 512 ≥ d + 1 = 257 |
+| Stages 2 / 3 / 4 | 150 / 150 / 300 steps | 4,000 / 8,000 / 30,000 steps |
+| Stage 5 | 2 iterations × 2 rollouts | 6 iterations × 18 rollouts, 3,000 steps each |
+| Precision | FP32 | bfloat16 autocast and TF32 on CUDA |
+
+Every value is a command-line option (`python run_t1_training.py --help`). The `ncp-l4` step counts are a
+starting point that has not been run on an L4 yet (see Status).
+
+* **Data without small files.** A shard is a handful of contiguous `.npy` arrays of states plus one JSON
+  manifest (`training/shards.py`). It is loaded once and kept on the training device; `--data-dir /dev/shm/...`
+  keeps the shards off the block device and `mmap=True` maps them instead. Frames are rendered in batches on
+  the training device. After Stage 1 the frozen latents are cached once, so Stages 2 to 5 read no images.
+* **Precision.** On CUDA the ViT, MLP and transformer passes run under `torch.autocast(dtype=torch.bfloat16)`
+  with TF32 matmuls. The VICReg and SIGReg statistics (FP64), γ̄* and the standardization statistics, P_bus
+  and the RVQ (assignment, codebook updates, restarts) and every safety computation run with autocast and
+  TF32 switched off.
+* **Invariants, each checked at run time.**
+  * The Table 3 count is 18,669,514 for the full networks.
+  * Stage 1 uses B ≥ d + 1 (Lemma 1); only `smoke` may go below, with a warning. The log holds v(Z), c(Z),
+    λ_min and λ_max of the sample covariance and the Lemma 1 bound.
+  * E_ψ and P_ω are frozen after Stage 1, P_bus and the RVQ after Stage 2, the master after Stage 3. Every
+    later stage checks that they carry no gradients and are bit-identical when the stage ends.
+  * γ̄*, μ_Z, μ_S and σ_S are fixed at the end of Stage 1 and stored in every checkpoint and in the bundle.
+  * Stage 3 trains on decoded quantized uplinks with the Stage-1 EMA encoder as target at T_M = 1 s.
+  * Stage 4 takes its plans only from the frozen master on quantized uplinks, with 0.1 null-plan dropout.
+    It refuses a batch that carries future or target-encoder latents.
+  * Stage 5 flies the learned clones and master behind the packet bus with native Stage A and Stage B, and
+    relabels with the expert. The barrier acts on the rollouts only and is never part of a loss.
+* **Reproducibility.** Every stage is seeded from (seed, stage), so a run that resumes between stages draws
+  the same numbers. Multi-threaded and CUDA kernels can still change the last bits of a gradient from run to
+  run. `--deterministic` selects PyTorch's deterministic algorithms; two CPU runs then give bit-identical
+  bundles (not checked on CUDA yet).
+* **Outputs.** `ckpt/stage1.pt` … `stage5.pt` (Stages 1 and 4 also checkpoint every 2,000 steps),
+  `metrics.jsonl` (one JSON object per log event), `summary.json`, `config.json` and `bundle.pt`.
+  `--resume` skips finished stages and continues an interrupted one.
+
+#### Trained-network evaluation
+
+With `--checkpoint`, `run_sitl_demo.py` replaces the privileged expert by the trained master and clones,
+behind the same 35 / 36 / 22-byte packets and the same CBF-DeGG-Flow layer. `--eval-suite t1` runs three
+variants on T1 (N_a = 8, W1) and on the exact two-vehicle antipodal standoff, with the same seeds for every
+variant, and writes `eval_t1.json` and `eval_t1.md`:
+
+| Variant | Setting |
+|---|---|
+| V1 | K = 2, Stage A and Stage B, joint mode sampled by the master |
+| V0 | ν_k = 0: Stage B only (criterion S1) |
+| IND | every clone samples its mode alone and receives the null plan (Proposition 7, criterion S3) |
+
+The table reports success rate, collision rate, stall rate, d_min, makespan, T_dec (network, P_t
+construction and Stage-A QP), Stage-B intervention (mean and p95) and the fallback rate.
+`--with-expert` adds the privileged expert as a reference row.
+
+#### Stage scripts
+
+The stages can also be run one by one. Each script loads the previous checkpoint, freezes what the paper
+freezes and saves a new checkpoint.
 
 ```bash
 python -m cma_vpa.training.data          --out t1.pt --episodes 40
@@ -160,7 +256,7 @@ python -m cma_vpa.training.stage2_bus    --data t1.pt --init ckpt/stage1.pt --ou
 python -m cma_vpa.training.stage3_master --data t1.pt --init ckpt/stage2.pt --out ckpt/stage3.pt
 python -m cma_vpa.training.stage4_policy --data t1.pt --init ckpt/stage3.pt --out ckpt/stage4.pt
 python -m cma_vpa.training.stage5_dagger --data t1.pt --init ckpt/stage4.pt --out ckpt/stage5.pt
-python run_sitl_demo.py --policy learned --checkpoint ckpt/stage5.pt --stage-a
+python run_sitl_demo.py --checkpoint ckpt/stage5.pt
 ```
 
 `--tiny` switches every stage to a small model with the same structure for quick experiments.
@@ -192,6 +288,8 @@ Adapting `training/data.py` to these records is the remaining step for a trained
 | Prop. 7 / Table 10 | Two-agent head-on crossing, L = 20 m | (a) Standoff at x = ±0.616 m, d_min = 1.231 m, lateral exactly 0. (b) Drift to y = ∓3.33 m, relative offset exactly 0. (c) Relative lateral acceleration exactly −4 h v_lat, offset up to 4.55 m, d_min = 3.108 m, both goals reached at **5.24 s**, which matches the paper |
 | Table 9 | Barrier, margins, Theorem 1 | Reproduced in `tests/test_safety.py`, including λ_min = 1.261, α1''(0) = −79.86 and R_com = 29.864 m |
 | Section 4.8 | Five steps per stage | No NaN; frozen modules bit-identical and without gradients; checkpoint reload deterministic; no barrier call in any loss |
+| Lemma 17, Algorithm 2 | Native Stage A against the PyTorch solver (`tests/test_native_qp.py`) | Hildreth sweeps agree to 1e-10; exact projection agrees with the PyTorch polish and with a brute-force active-set reference; terminal chunk in P_t; empty P_t reported by both; under 2 ms per clone and more than 5× faster (asserted) |
+| Section 4.8 | End-to-end run (`tests/test_t1_pipeline.py`) | Shards round-trip bit-exactly; batches equal the reference loaders; every stage loss falls; freezing order and stored statistics hold; Stage 4 output is unchanged when all later and target-encoder latents are destroyed; barrier entry points raise if called in Stages 1–4; closed-loop S_t equals the recorded training input |
 
 ### Task T2 (`tests/test_dual_arm.py`)
 
@@ -213,7 +311,9 @@ Adapting `training/data.py` to these records is the remaining step for a trained
 ## SITL results
 
 These numbers come from the privileged expert driving the real master/clone message path and the real
-safety layer. They do not evaluate a trained network.
+safety layer. They do not evaluate a trained network. Trained-network numbers come from
+`run_sitl_demo.py --checkpoint <bundle> --eval-suite t1`; none are reported here yet, because the full
+`ncp-l4` run needs a GPU (see Status).
 
 ### Task T1 (wind W1 unless noted)
 
@@ -296,6 +396,27 @@ The following choices fill places where the paper leaves details open.
 * **Stage 4 conditioning.** The master's global mode is set to the episode's handedness label, so that
   the plan matches the mode that the expert chunk realizes. The local mode is the master's own argmax,
   as at deployment.
+* **Native Stage A.** P_t has 3H = 96 variables and every row touches at most two consecutive knots, so the
+  rows are stored with one shared sparsity pattern (at most 6 nonzeros). `stage_a_qp.c` runs the same
+  Hildreth sweeps as the PyTorch solver (same row order and stopping test). For the exact projection at the
+  last flow step it runs a Mehrotra interior-point iteration on the banded normal equations, then an
+  active-set polish, and accepts the result only with a KKT certificate; an empty P_t is reported through a
+  Farkas certificate. An element without a certificate is solved again by the PyTorch polish, so the
+  returned chunk never depends on an uncertified native result. `CMA_VPA_STAGE_A=auto|native|torch` or
+  `--stage-a-backend` selects the backend. In a stress run of 3,630 projections, 3 fell back.
+* **Proprioception scale.** The expert barely excites some channels of S_t (vertical speed, altitude
+  error, lateral speed of a two-vehicle crossing), so their sample deviations are 1e-3 or less. Dividing by
+  them turned a centimetre of closed-loop drift into an input of tens of standard deviations, and trained
+  clones diverged within a second. σ_S is therefore bounded below (`PROPRIO_STD_FLOOR`: 0.1 for the unit-scaled
+  channels, 0.5 m for the altitude error). `stage1_repr --no-sd-floor` restores the old rule.
+* **Last setpoint ā_t.** The data record the setpoint that the executor dispatched last. A trained clone now
+  receives the same quantity at every decision (`normalize_setpoint`); before, it used the first knot of its
+  own previous chunk.
+* **σ̄ slot of S_t.** Expert data carry σ̄ = 0 in S_t, while a trained clone feeds its filtered σ̄ (about 0.1).
+  The slot is unscaled and the difference is small, but it is a remaining train/deploy difference.
+* **Learned runtime.** A reused master resets its sequence filter at the start of a mission; without the
+  reset it rejected the uplinks of the next mission as old. `--mode independent` with trained clones samples
+  one mode per clone and issues the null plan; before, it only removed the master.
 * **Expert.** The privileged centralized expert is a roundabout planner with a shared handedness. It
   stands in for the SCP planner [82], and its two modes are exact mirror images (Lemma 3).
 * **Simulator.** Wind enters as a drag-type tracking error with slow integral compensation. It is
@@ -366,8 +487,14 @@ The following choices fill places where the paper leaves details open.
 * **Section 7 hardware and simulator experiments.** The paper pre-registers Isaac Sim / Pegasus, PX4 SITL
   and HITL, Jetson latency and the ManiSkill3 / SAPIEN arm experiments. They are not part of this code.
   The lightweight simulators here stand in for them.
-* **Stage A.** Guidance runs in eager PyTorch at about 125–150 ms per decision, so the 30 Hz clone budget
-  needs a native QP port.
+* **Stage A.** With the native kernel, guidance of one team decision (8 clones, K = 2) takes about 4 ms on a
+  2-core CPU, 0.5 ms per clone, against about 480 ms in eager PyTorch. Without a C compiler the PyTorch path
+  is used and the 30 Hz clone budget does not hold.
+* **Trained T1 policy.** The full `ncp-l4` run and the CUDA paths (bfloat16 autocast, TF32) have not been
+  executed yet; they need a GPU. On a 2-core CPU, tiny networks trained for a few minutes cross at
+  N_a = 2 in every evaluation episode and stall at N_a = 8: the clones select the avoidance primitive
+  0.5 to 1 s late, Stage B becomes infeasible near the centre and the team stays in the braking fallback
+  (no collision). Whether the full networks pass S1 to S3 is what the evaluation suite will show.
 * **Task T2 training.** The stage scripts are written for T1 data. The T2 environment, labels, recording
   and the d_a = 7 clone are in place, but the stage adapters for T2 are not.
 

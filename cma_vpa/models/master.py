@@ -136,6 +136,16 @@ class MasterPlanner(nn.Module):
         self.seq = 0
         self.uplink_filter = SequenceFilter(16)
 
+    def reset_mission(self) -> None:
+        """Forget the sequence state of the previous mission.
+
+        Clones restart their uplink sequence numbers with every mission; without
+        this, a planner that is reused would reject the new mission's uplinks as
+        old until they overtake the last sequence number of the previous one.
+        """
+        self.seq = 0
+        self.uplink_filter.reset()
+
     # ------------------------------------------------------------------ J_Omega
     def encode(self, x_hat: Tensor, sigma: Tensor, present: Tensor, c_text: Tensor, z_goal: Tensor):
         """``(h (B, N, W), h0 (B, W))`` from decoded uplinks.
@@ -170,8 +180,10 @@ class MasterPlanner(nn.Module):
         if greedy:
             u_g = gl.argmax(-1)
         else:
-            p = F.softmax(gl / temperature, -1)
-            u_g = torch.multinomial(p, 1, generator=generator).squeeze(-1)
+            p = F.softmax(gl.float() / temperature, -1)
+            if generator is not None:                    # sample on the generator's device
+                p = p.to(generator.device)
+            u_g = torch.multinomial(p, 1, generator=generator).squeeze(-1).to(gl.device)
         ll = self.local_logits(h, u_g)
         return u_g, ll.argmax(-1), gl, ll
 

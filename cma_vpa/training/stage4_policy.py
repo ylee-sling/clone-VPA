@@ -22,6 +22,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 from typing import Dict, List, Optional
 
 import torch
@@ -48,10 +49,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 class PolicyTrainer:
-    """One optimizer over the Stage-4 trainable modules; shared with Stage 5 (DAgger)."""
+    """One optimizer over the Stage-4 trainable modules; shared with Stage 5 (DAgger).
 
-    def __init__(self, clone, master, args, device, generator: torch.Generator):
+    ``precision`` (optional, :class:`cma_vpa.training.pipeline.Precision`) enables mixed
+    precision: the selector and the flow field run under autocast, while the frozen
+    bus/RVQ path and the plan quantization run in true FP32 and both losses are
+    evaluated in FP32. Without it every operation is FP32, as before.
+    """
+
+    def __init__(self, clone, master, args, device, generator: torch.Generator, precision=None):
         self.clone, self.master, self.args, self.dev, self.g = clone, master, args, device, generator
+        self.precision = precision
         freeze(clone, master)
         mods = [clone.selector, clone.mode_emb, clone.field, clone.plan_decoder]
         if clone.goal_token is not None:
@@ -68,35 +76,79 @@ class PolicyTrainer:
         for p in self.params:
             p.requires_grad_(True)
 
-    def step(self, tb) -> Dict[str, float]:
+    def loss(self, tb, generator: Optional[torch.Generator] = None):
+        """``L_CFM + lambda_h L_CE`` of a team batch: ``(loss, terms, primitive accuracy)``.
+
+        ``generator`` (on the batch device) draws the plan dropout, the flow time and the noise;
+        by default the trainer's CPU generator is used on the CPU and the global RNG elsewhere.
+        """
         clone, master, a = self.clone, self.master, self.args
+        prec = self.precision
         m = tb.present
-        inp = master_inputs(clone, tb)
-        with torch.no_grad():
-            c_tilde = clone.text_proj(tb.c_text)
-            mo = master(inp["x_hat"], inp["sigma"], tb.present, c_tilde, inp["z_goal"], u_g=tb.u_g)
-            pi_hat = clone.rvq.decode(clone.rvq.encode(mo.plan))           # what the downlink conveys
-            u_M = mo.u_M[m]
-            z = inp["z"][m]
-            S = tb.S[m].clone()
-            S[:, 10] = inp["sigma_flat"]                                    # sigma_bar slot of S_t
-            g_t = goal_feature(tb.rel_goal[m])
-            c_rep = c_tilde.unsqueeze(1).expand(-1, m.shape[1], -1)[m]
-        drop = torch.rand(u_M.shape[0], generator=self.g).to(self.dev) < a.plan_dropout
-        kv = clone.plan_kv(pi_hat[m], u_M, inp["z_goal"][m], drop=drop)
-        logits = clone.selector(z, g_t, clone.standardize_s(S), c_rep, clone.mode_emb(u_M))
-        cond = clone.conditioning(tb.prim[m], z, inp["z_hat"], S, g_t, c_rep, u_M)
-        loss, terms = policy_loss(clone.field, tb.A[m], cond, kv, logits, tb.prim[m], a.lambda_h,
-                                  generator=self.g if self.dev.type == "cpu" else None)
+        # Stage 4 conditions only on what a clone has at decision time: the batch must not carry the future
+        if getattr(tb, "frames_future", None) is not None or getattr(tb, "z_future", None) is not None:
+            raise RuntimeError("Stage-4 batches must not contain future frames or latents (no target leakage)")
+        with (prec.exact() if prec is not None else contextlib.nullcontext()):
+            inp = master_inputs(clone, tb)                                  # frozen bus / RVQ path in true FP32
+            with torch.no_grad():
+                c_tilde = clone.text_proj(tb.c_text)
+                mo = master(inp["x_hat"], inp["sigma"], tb.present, c_tilde, inp["z_goal"], u_g=tb.u_g)
+                pi_hat = clone.rvq.decode(clone.rvq.encode(mo.plan.float()))    # what the downlink conveys
+                u_M = mo.u_M[m]
+                z = inp["z"][m]
+                S = tb.S[m].clone()
+                S[:, 10] = inp["sigma_flat"].to(S.dtype)                    # sigma_bar slot of S_t
+                g_t = goal_feature(tb.rel_goal[m])
+                c_rep = c_tilde.unsqueeze(1).expand(-1, m.shape[1], -1)[m]
+        if generator is not None:
+            drop = torch.rand(u_M.shape[0], generator=generator, device=generator.device).to(self.dev) < a.plan_dropout
+            noise_gen = generator
+        else:
+            drop = torch.rand(u_M.shape[0], generator=self.g).to(self.dev) < a.plan_dropout
+            noise_gen = self.g if self.dev.type == "cpu" else None
+        if prec is None:
+            kv = clone.plan_kv(pi_hat[m], u_M, inp["z_goal"][m], drop=drop)
+            logits = clone.selector(z, g_t, clone.standardize_s(S), c_rep, clone.mode_emb(u_M))
+            cond = clone.conditioning(tb.prim[m], z, inp["z_hat"], S, g_t, c_rep, u_M)
+            field = clone.field
+        else:
+            with prec.autocast():
+                kv = clone.plan_kv(pi_hat[m], u_M, inp["z_goal"][m], drop=drop)
+                logits = clone.selector(z, g_t, clone.standardize_s(S), c_rep, clone.mode_emb(u_M))
+                cond = clone.conditioning(tb.prim[m], z, inp["z_hat"], S, g_t, c_rep, u_M)
+            logits = logits.float()
+
+            def field(a_tau, tau, cond_, kv_):                              # network under autocast, loss in FP32
+                with prec.autocast():
+                    v = clone.field(a_tau, tau, cond_, kv_)
+                return v.float()
+        loss, terms = policy_loss(field, tb.A[m], cond, kv, logits, tb.prim[m], a.lambda_h, generator=noise_gen)
+        acc = float((logits.detach().argmax(-1) == tb.prim[m]).float().mean())
+        return loss, terms, acc
+
+    def step(self, tb) -> Dict[str, float]:
+        """One optimizer step on a team batch."""
+        loss, terms, acc = self.loss(tb)
         assert_finite("stage-4 loss", loss)
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.params, a.grad_clip)
+        torch.nn.utils.clip_grad_norm_(self.params, self.args.grad_clip)
         self.opt.step()
-        acc = float((logits.argmax(-1) == tb.prim[m]).float().mean())
         h = {"loss": float(loss.detach()), "cfm": float(terms["cfm"]), "ce": float(terms["ce"]), "acc": acc}
         self.history.append(h)
         return h
+
+    @torch.no_grad()
+    def evaluate(self, batches, seed: int = 0) -> float:
+        """Mean loss over fixed team batches with fixed noise (comparable before / after an update phase)."""
+        was_training = [mod.training for mod in self.modules]
+        for mod in self.modules:
+            mod.eval()
+        gen = torch.Generator(device=self.dev).manual_seed(seed)
+        total = sum(float(self.loss(tb, generator=gen)[0]) for tb in batches) / max(1, len(batches))
+        for mod, flag in zip(self.modules, was_training):
+            mod.train(flag)
+        return total
 
 
 def load_stage3(path: str, dev: torch.device):

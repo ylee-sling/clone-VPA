@@ -55,18 +55,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 @torch.no_grad()
 def master_inputs(clone, tb) -> Dict[str, torch.Tensor]:
-    """Decoded quantized uplinks, uncertainty and milestone latents of a :class:`TeamBatch` (frozen clone)."""
+    """Decoded quantized uplinks, uncertainty and milestone latents of a :class:`TeamBatch` (frozen clone).
+
+    If the batch carries frozen latents ``tb.z`` / ``tb.z_goal`` (the latent cache of
+    :class:`cma_vpa.training.shards.T1Data`) they are used directly; otherwise the frames
+    are encoded here. Both give the same values, because ``E_psi`` is frozen.
+    """
     B, N = tb.present.shape
     m = tb.present
-    z = clone.encoder(tb.frames[m])
+    cached = getattr(tb, "z", None) is not None
+    z = tb.z[m].float() if cached else clone.encoder(tb.frames[m])
     pred = clone.predictor(z, clone.prim_emb(tb.prim[m]), tb.a_bar[m])
     codes = clone.rvq.encode(clone.bus_latent(z))
     x_hat = torch.zeros(B, N, clone.cfg.bus_dim, device=z.device)
     x_hat[m] = clone.rvq.decode(codes).to(x_hat.dtype)
     sigma = torch.zeros(B, N, device=z.device)
-    sigma[m] = pred.sigma
+    sigma[m] = pred.sigma.to(sigma.dtype)
     zg = torch.zeros(B, N, clone.cfg.latent_dim, device=z.device)
-    zg[m] = clone.encoder(tb.milestones[m])
+    zg[m] = tb.z_goal[m].float() if cached else clone.encoder(tb.milestones[m])
     zt = torch.zeros(B, N, clone.cfg.latent_dim, device=z.device)
     zt[m] = z
     return {"x_hat": x_hat, "sigma": sigma, "z_goal": zg, "z": zt, "codes": codes, "z_hat": pred.z_hat,

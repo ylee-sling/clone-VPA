@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 SLING AI Inc.
+
 name: tests
 
 on:
@@ -7,11 +10,18 @@ on:
 
 jobs:
   pytest:
+    name: pytest (Python ${{ matrix.python-version }}, Stage A ${{ matrix.stage-a }})
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.12"]
+        # native: the C kernel of cma_vpa.safety.native_qp, compiled with the runner's gcc
+        # torch:  the kernel disabled, i.e. what a machine without a C compiler runs
+        stage-a: ["native", "torch"]
+    env:
+      CMA_VPA_NATIVE: ${{ matrix.stage-a == 'native' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -22,5 +32,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[test]"
+      - name: Build the native Stage-A kernel
+        if: matrix.stage-a == 'native'
+        run: python -m cma_vpa.safety.native_build --build --require --bench
+      - name: Confirm the PyTorch fallback is active
+        if: matrix.stage-a == 'torch'
+        run: |
+          python - <<'PY'
+          from cma_vpa.safety import native_qp
+          assert not native_qp.available(), "the native kernel must be disabled in this job"
+          print(native_qp.status().reason)
+          PY
       - name: Run the test suite
         run: python -m pytest -q
