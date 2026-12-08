@@ -178,7 +178,7 @@ views at the 30 Hz decision rate.
 `run_t1_training.py` collects privileged-expert trajectories and runs Stages 1 to 5 with checkpoints, JSON
 metrics and a deployable bundle. `scripts/setup_and_run_ncp_l4.sh` lists the exact commands for a fresh
 Naver Cloud Platform server with one NVIDIA L4 (environment check, kernel build, tests, smoke run, the full
-run under `nohup`, evaluation).
+run and the evaluation in `tmux`).
 
 ```bash
 python run_t1_training.py --profile smoke  --out runs/smoke

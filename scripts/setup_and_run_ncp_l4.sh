@@ -12,10 +12,15 @@
 #   bash scripts/setup_and_run_ncp_l4.sh build     # compile and benchmark the native Stage-A kernel
 #   bash scripts/setup_and_run_ncp_l4.sh test      # pytest (all tests, native path)
 #   bash scripts/setup_and_run_ncp_l4.sh smoke     # end-to-end smoke run on the GPU + evaluation suite
-#   bash scripts/setup_and_run_ncp_l4.sh train     # full ncp-l4 run under nohup (resumable)
+#   bash scripts/setup_and_run_ncp_l4.sh train     # full ncp-l4 run in a tmux session (resumable)
 #   bash scripts/setup_and_run_ncp_l4.sh status    # progress of the full run
-#   bash scripts/setup_and_run_ncp_l4.sh eval      # trained-network evaluation suite on the bundle
+#   bash scripts/setup_and_run_ncp_l4.sh eval      # trained-network evaluation suite, in a tmux session
 #   bash scripts/setup_and_run_ncp_l4.sh all       # check, install, build, test, smoke, train
+#
+# Long jobs (train, eval) run in tmux. Started outside tmux, the script opens a detached session
+# (TMUX_SESSION, or TMUX_SESSION-eval) that runs the job and prints the 'tmux attach' command; the
+# session stays open after the job ends so its last output can be read. Started inside tmux, the job
+# runs in the foreground of the current pane. Either way the output is also appended to a log file.
 #
 # Settings (environment variables):
 #
@@ -26,6 +31,7 @@
 #   TORCH_INDEX_URL  wheel index for PyTorch, if the default CUDA build does not match the driver
 #              (pick the build for the driver shown by nvidia-smi: https://pytorch.org/get-started/locally/)
 #   EXTRA      extra arguments for run_t1_training.py, e.g. EXTRA="--s1-steps 40000 --seed 1"
+#   TMUX_SESSION  tmux session of the full run; the evaluation uses TMUX_SESSION-eval (default cma-vpa-t1)
 #
 # Why the defaults look like this. The training loop does no disk I/O: the trajectories are a few
 # contiguous .npy arrays of states (a few hundred MB) that are loaded once and kept on the GPU, frames
@@ -42,6 +48,9 @@ VENV="${VENV:-.venv}"
 EPISODES="${EPISODES:-20}"
 EXTRA="${EXTRA:-}"
 SMOKE_DIR="${SMOKE_DIR:-runs/smoke_ncp_l4}"
+TMUX_SESSION="${TMUX_SESSION:-cma-vpa-t1}"
+# settings handed to the script when it is started again inside a new tmux session
+PASS_VARS=(RUN_DIR DATA_DIR VENV EPISODES EXTRA SMOKE_DIR TMUX_SESSION TORCH_INDEX_URL)
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -63,6 +72,11 @@ step_check() {
     echo "RAM:        $(free -g | awk '/^Mem:/ {print $2 " GB total, " $7 " GB available"}')"
     echo "/dev/shm:   $(df -h /dev/shm | awk 'NR==2 {print $2 " total, " $4 " free"}')"
     echo "disk (.):   $(df -h . | awk 'NR==2 {print $4 " free"}')"
+    if command -v tmux >/dev/null; then
+        echo "tmux:       $(tmux -V)"
+    else
+        die "tmux not found: the train and eval steps run in tmux (sudo apt-get install -y tmux)"
+    fi
     command -v python3 >/dev/null || die "python3 not found"
     python3 -c 'import sys; assert sys.version_info >= (3, 10), "Python >= 3.10 is required"; print("python:    ", sys.version.split()[0])'
     if command -v gcc >/dev/null || command -v cc >/dev/null || command -v clang >/dev/null; then
@@ -135,28 +149,79 @@ restore_data() {
     fi
 }
 
+session_alive() {
+    # 0 if tmux session $1 exists with a live pane (a finished job leaves a dead pane behind)
+    tmux has-session -t "=$1" 2>/dev/null || return 1
+    tmux list-panes -t "=$1" -F '#{pane_dead}' 2>/dev/null | grep -q '^0$'
+}
+
+in_tmux_or_launch() {
+    # in_tmux_or_launch STEP SESSION LOG
+    # Inside tmux: return 0, the caller runs the job in the foreground of this pane.
+    # Outside tmux: start 'this-script STEP' in a new detached session and return 1.
+    local step="$1" session="$2" log="$3"
+    [ -n "${TMUX:-}" ] && return 0
+    command -v tmux >/dev/null || die "tmux not found (sudo apt-get install -y tmux)"
+    if session_alive "$session"; then
+        die "tmux session '$session' is still running a job. Attach with: tmux attach -t $session
+       (to start another job alongside it, set TMUX_SESSION to a different name)"
+    fi
+    tmux kill-session -t "=$session" 2>/dev/null || true       # a finished job's session, kept for reading
+    local cmd v
+    cmd="cd $(printf '%q' "$PWD") && env"
+    for v in "${PASS_VARS[@]}"; do
+        cmd+=" $v=$(printf '%q' "${!v:-}")"
+    done
+    cmd+=" bash $(printf '%q' "$0") $step"
+    # remain-on-exit keeps the pane, and the job's last output, after the job ends
+    tmux new-session -d -s "$session" -x 200 -y 50 "$cmd" \; set-option -w remain-on-exit on
+    echo "started '$step' in tmux session '$session'"
+    echo "  attach:   tmux attach -t $session      (detach again with Ctrl-b d)"
+    echo "  log:      $log"
+    return 1
+}
+
+run_logged() {
+    # run_logged LOG CMD...: live output in this pane, appended to LOG; returns the exit code of CMD
+    local log="$1"; shift
+    mkdir -p "$(dirname "$log")"
+    printf '\n===== %s  %s\n' "$(date '+%F %T')" "$*" >> "$log"
+    PYTHONUNBUFFERED=1 "$@" 2>&1 | tee -a "$log"
+}
+
 step_train() {
     activate
     mkdir -p "$RUN_DIR" "$DATA_DIR"
+    in_tmux_or_launch train "$TMUX_SESSION" "$RUN_DIR/train.log" || {
+        echo "  progress: bash $0 status"
+        echo "  metrics:  $RUN_DIR/metrics.jsonl (one JSON object per log event), $RUN_DIR/summary.json"
+        echo "  stop:     Ctrl-c inside the session; then '$0 train' resumes the run"
+        return 0
+    }
     restore_data
     say "full run (profile ncp-l4) -> $RUN_DIR, shards in $DATA_DIR"
+    echo $$ > "$RUN_DIR/train.pid"
+    trap 'rm -f "$RUN_DIR/train.pid"' EXIT
     # --resume skips finished stages and continues Stage 1 / 4 / 5 from their last in-stage checkpoint,
     # so this same command restarts an interrupted run
+    local rc=0
     # shellcheck disable=SC2086
-    nohup bash -c "python run_t1_training.py --profile ncp-l4 --out '$RUN_DIR' --data-dir '$DATA_DIR' --resume $EXTRA \
-        && mkdir -p '$RUN_DIR/data_copy' && cp -a '$DATA_DIR/.' '$RUN_DIR/data_copy/'" \
-        > "$RUN_DIR/train.log" 2>&1 &
-    echo $! > "$RUN_DIR/train.pid"
-    echo "started, PID $(cat "$RUN_DIR/train.pid")"
-    echo "  follow:   tail -f $RUN_DIR/train.log"
-    echo "  progress: bash $0 status"
-    echo "  metrics:  $RUN_DIR/metrics.jsonl (one JSON object per log event), $RUN_DIR/summary.json"
-    echo "  stop:     kill \$(cat $RUN_DIR/train.pid)    # then '$0 train' resumes"
+    run_logged "$RUN_DIR/train.log" python run_t1_training.py --profile ncp-l4 --out "$RUN_DIR" \
+        --data-dir "$DATA_DIR" --resume $EXTRA || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "training stopped with exit code $rc; '$0 train' resumes it" | tee -a "$RUN_DIR/train.log"
+        return "$rc"
+    fi
+    mkdir -p "$RUN_DIR/data_copy"
+    cp -a "$DATA_DIR/." "$RUN_DIR/data_copy/"
+    echo "training finished; bundle: $RUN_DIR/bundle.pt; next: bash $0 eval" | tee -a "$RUN_DIR/train.log"
 }
 
 step_status() {
     [ -f "$RUN_DIR/train.log" ] || die "no run in $RUN_DIR"
-    if [ -f "$RUN_DIR/train.pid" ] && kill -0 "$(cat "$RUN_DIR/train.pid")" 2>/dev/null; then
+    if command -v tmux >/dev/null && session_alive "$TMUX_SESSION"; then
+        echo "running in tmux session '$TMUX_SESSION' (tmux attach -t $TMUX_SESSION)"
+    elif [ -f "$RUN_DIR/train.pid" ] && kill -0 "$(cat "$RUN_DIR/train.pid")" 2>/dev/null; then
         echo "running (PID $(cat "$RUN_DIR/train.pid"))"
     else
         echo "not running"
@@ -170,9 +235,10 @@ step_status() {
 step_eval() {
     activate
     [ -f "$RUN_DIR/bundle.pt" ] || die "no bundle in $RUN_DIR yet (training still running? see: $0 status)"
+    in_tmux_or_launch eval "$TMUX_SESSION-eval" "$RUN_DIR/eval.log" || return 0
     say "trained-network evaluation suite, $EPISODES episodes per cell"
-    python run_sitl_demo.py --checkpoint "$RUN_DIR/bundle.pt" --eval-suite t1 --episodes "$EPISODES" \
-        --with-expert 2>&1 | tee "$RUN_DIR/eval.log"
+    run_logged "$RUN_DIR/eval.log" python run_sitl_demo.py --checkpoint "$RUN_DIR/bundle.pt" --eval-suite t1 \
+        --episodes "$EPISODES" --with-expert
     echo "report: $RUN_DIR/eval_t1/eval_t1.md and eval_t1.json"
 }
 
@@ -186,5 +252,5 @@ case "${1:-}" in
     status)  step_status ;;
     eval)    step_eval ;;
     all)     step_check; step_install; step_build; step_test; step_smoke; step_train ;;
-    *)       sed -n '5,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *)       sed -n '5,41p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
