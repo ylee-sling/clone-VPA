@@ -739,8 +739,8 @@ def test_eval_suite_t1_writes_the_hypothesis_report(run_dir, tmp_path):
     out, _ = run_dir
     report = run_sitl_demo.main(["--checkpoint", str(out / "bundle.pt"), "--eval-suite", "t1", "--episodes", "1",
                                  "--episodes-r0", "1", "--episodes-diag", "1", "--episodes-tight", "1",
-                                 "--tight-cells", "n8w2", "--bench-episodes", "1", "--workers", "1", "--t-max",
-                                 "0.6", "--with-expert", "--eval-out", str(tmp_path)])
+                                 "--tight-cells", "n8w2", "--bench-episodes", "1", "--bench-decisions", "30",
+                                 "--workers", "1", "--t-max", "0.6", "--with-expert", "--eval-out", str(tmp_path)])
     rows = report["results"]
     cells = [(r["cell"], r["variant"]) for r in rows]
     assert cells == [("T1 N=8 W1", v) for v in ("V1", "V0", "IND", "V1_FP16", "V1_FRESH", "EXP", "R0")] + \
@@ -771,7 +771,10 @@ def test_eval_suite_t1_writes_the_hypothesis_report(run_dir, tmp_path):
     assert H["H2"]["T1 N=8 W1"]["ucb_at_most_0.1pct"].startswith("underpowered")
     assert H["H2"]["T1 N=8 W1"]["zero_collisions_when_feasible"] == "pass"
     h1 = report["h1"]
-    assert h1["decisions"] > 10 and h1["single_clone"]["T_dec"]["p50"] > 0 and h1["team_batch"] == 8
+    # one 0.6 s episode gives fewer than 30 decisions: the benchmark adds a second one
+    assert h1["episodes"] == 2 and h1["decisions"] >= 30 and h1["team_batch"] == 8
+    assert h1["single_clone"]["T_dec"]["n"] == h1["decisions"] and h1["team"]["T_dec"]["n"] == h1["decisions"]
+    assert h1["single_clone"]["T_dec"]["p50"] > 0 and h1["team"]["t_E"]["p50"] > 0
     assert h1["stage_b_per_agent_ms"]["n"] > 50
     assert h1["stage_b_per_agent_ms"]["p50"] >= h1["stage_b_qp_ms"]["p50"] > 0
     t = h1["single_clone"]

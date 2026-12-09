@@ -51,10 +51,11 @@ Everything runs on CPU. On a machine without a GPU, `pip install torch --index-u
 https://download.pytorch.org/whl/cpu` first, as the CI workflow does. The training scripts take `--device auto`,
 which picks CUDA or MPS when available.
 
-Stage A of the safety layer has a small C kernel (`cma_vpa/safety/stage_a_qp.c`). It is compiled on first use
-with the system C compiler (`cc`, `gcc` or `clang`, `-O3`) and loaded through `ctypes`, so it needs a compiler
-(`sudo apt-get install build-essential`) and no extra Python package. Without a compiler, or with
-`CMA_VPA_NATIVE=0`, the PyTorch solver runs instead and nothing else changes.
+Stage A and Stage B of the safety layer have small C kernels (`cma_vpa/safety/stage_a_qp.c`,
+`stage_b_qp.c`). They are compiled on first use with the system C compiler (`cc`, `gcc` or `clang`, `-O3`)
+into one library and loaded through `ctypes`, so they need a compiler (`sudo apt-get install build-essential`)
+and no extra Python package. Without a compiler, or with `CMA_VPA_NATIVE=0`, the PyTorch solvers run instead
+and nothing else changes.
 
 ```bash
 python -m cma_vpa.safety.native_build --build --bench    # compile, report, time one decision against PyTorch
@@ -84,8 +85,9 @@ clone-VPA/
 │   │   ├── margins.py           Reciprocal shares with margins, inactivity certificates, R_com (Lemmas 12-15)
 │   │   ├── qp_solvers.py        Lemma 18 closed form, grouped Hildreth + exact polish, Stage-B routing
 │   │   ├── degg_flow.py         Stage A polytope and GUIDEDSOLVE (Algorithm 2, Lemma 17), native or PyTorch
-│   │   ├── native_qp.py         Native Stage-A projection: sparse rows, auto-built C kernel (ctypes), fallback
+│   │   ├── native_qp.py         Native Stage A and Stage B: auto-built C kernels (ctypes), PyTorch fallback
 │   │   ├── stage_a_qp.c         C99 kernel: sparse Hildreth sweeps and the certified exact projection
+│   │   ├── stage_b_qp.c         C99 kernel: Eq. (27) shares, Lemmas 12-15, Lemma 18, Hildreth + enumeration
 │   │   ├── native_build.py      Command line: build and benchmark the kernel
 │   │   ├── fallback.py          Jerk-optimal braking (Eq. 36), Prop. 9 envelope
 │   │   ├── executor.py          100 Hz TICK (Algorithm 1), radius admission, PX4 setpoints
@@ -115,11 +117,12 @@ clone-VPA/
 │       │                        dual-arm simulator (100 Hz, zero-order hold)
 │       └── dual_arm_assembly.py Task T2 with a ManiSkill3-style API, expert, role-order master, runner,
 │                                pd_ee_delta_pose conversion
-├── tests/                       221 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
+├── tests/                       242 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
 ├── run_sitl_demo.py             asyncio master / clone / executor loops on a virtual clock (T1 and T2);
 │                                trained-network evaluation with --checkpoint and --eval-suite t1
 ├── run_t1_training.py           one-command T1 training: expert collection and Stages 1-5 (smoke, ncp-l4)
 ├── scripts/setup_and_run_ncp_l4.sh  exact commands for an NCP Ubuntu server with one NVIDIA L4
+├── scripts/lib_tmux_jobs.sh     tmux jobs of the launchers: record the exit code, then close the session
 ├── push_to_github.sh            one-shot publishing script (see "Releasing to GitHub")
 ├── .github/workflows/tests.yml  CI: CPU PyTorch on Python 3.10 and 3.12, with and without the native kernel
 ├── CITATION.cff                 citation metadata ("Cite this repository" on GitHub)
@@ -130,7 +133,7 @@ clone-VPA/
 ## Quick start
 
 ```bash
-python -m pytest                          # 221 tests (220 run, 1 opt-in), about 4 minutes on a 2-core CPU
+python -m pytest                          # 242 tests (241 run, 1 opt-in), about 3 minutes on a 2-core CPU
 
 # Task T1: antipodal crossing
 python run_sitl_demo.py                                   # N_a = 8, wind W1, master joint mode
@@ -181,7 +184,11 @@ views at the 30 Hz decision rate.
 `run_t1_training.py` collects privileged-expert trajectories and runs Stages 1 to 5 with checkpoints, JSON
 metrics and a deployable bundle. `scripts/setup_and_run_ncp_l4.sh` lists the exact commands for a fresh
 Naver Cloud Platform server with one NVIDIA L4 (environment check, kernel build, tests, smoke run, the full
-run and the evaluation in `tmux`).
+run and the evaluation in `tmux`). A `tmux` session the script opens runs nothing but its job: when the job
+ends, its exit code is written to `RUN_DIR/train.status` (or `eval.status`) and to the end of the log, and the
+session closes itself, so `tmux ls` lists only jobs that are still running. `bash
+scripts/setup_and_run_ncp_l4.sh status` reports running, finished or FAILED with the exit code from that record
+(`TMUX_KEEP_OPEN=1` keeps a finished session open for reading).
 
 ```bash
 python run_t1_training.py --profile smoke  --out runs/smoke
@@ -264,9 +271,12 @@ The cells are:
   `--episodes` each). The speed limit v_h is not a factor: it sets the expert's cruise speed, while trained
   clones fly at the speed they learned.
 
-After the episodes, an isolated benchmark (H1) runs V1 episodes alone. A batch-one copy of the clone
-replays agent 0's inputs and its own P_t at every decision, and Stage B of one vehicle is timed on one CPU
-thread.
+After the episodes, an isolated benchmark (H1) runs V1 episodes alone, at least `--bench-episodes` (2) and
+more until `--bench-decisions` (400) batch-one decisions are recorded, so that the p99 bounds are decided. A
+batch-one copy of the clone replays agent 0's inputs and its own P_t at every decision, and Stage B of one
+vehicle is timed on one CPU thread (the native kernel when the executor uses it, with the shares and the
+projection also timed inside the kernel). An episode whose loops fail raises instead of ending as a stall,
+so a benchmark without decisions cannot pass unnoticed.
 
 The report (`eval_t1.json`, `eval_t1.md`) gives, per cell and variant:
 
@@ -335,6 +345,8 @@ Adapting `training/data.py` to these records is the remaining step for a trained
 | Table 9 | Barrier, margins, Theorem 1 | Reproduced in `tests/test_safety.py`, including λ_min = 1.261, α1''(0) = −79.86 and R_com = 29.864 m |
 | Section 4.8 | Five steps per stage | No NaN; frozen modules bit-identical and without gradients; checkpoint reload deterministic; no barrier call in any loss |
 | Lemma 17, Algorithm 2 | Native Stage A against the PyTorch solver (`tests/test_native_qp.py`) | Hildreth sweeps agree to 1e-10; exact projection agrees with the PyTorch polish and with a brute-force active-set reference; terminal chunk in P_t; empty P_t reported by both; under 2 ms per clone and more than 5× faster (asserted) |
+| Eq. (27), (34), Lemmas 12-18 | Native Stage B against the PyTorch path (`tests/test_native_stage_b.py`) | Every certificate (I1, I2, far, active, ill-posed, admission), routing, feasibility and optimality flag identical on 2,300+ random encounters (warm and cold starts, gentle and adversarial, d = 2, 3, 4); shares within 1e-12 relative, u within 1e-9; KKT check of multi-share solutions; a whole T1 crossing flies the same trajectory (1e-6 m) with either backend; one vehicle's call below 0.25 ms and more than 10× faster than PyTorch (asserted) |
+| Launchers | tmux jobs (`tests/test_launchers.py`) | A finished job records its exit code in `<step>.status` and the log, then closes its own session (real tmux on a private socket); `TMUX_KEEP_OPEN=1` keeps it; a user's own session is never killed; `status` reads the record |
 | Prop. 6 | Stage A against Stage B (`tests/test_stage_ab_consistency.py`) | 27 guided two-neighbour encounters on both backends: Stage-B intervention at knot 0 at most 1e-10 (the first-release construction: above 1 m/s² in all 27, up to 16.9 m/s²); closed loop with N_a = 4 without intervention or fallback; Lemma 17(c) holds with the pinned prefix |
 | Section 7.6 | Statistics and R0 (`tests/test_t1_evaluation.py`) | Clopper–Pearson bound solves the binomial tail (0.083% at 3,600 episodes); the p99 order-statistic bound needs 299 samples and covers; paired bootstrap; R0 admits one vehicle at a time, each once |
 | Section 7.5 | Evaluation suite (`tests/test_t1_pipeline.py`) | Every cell and variant and a verdict for H1–H4 and S1–S3; payloads 35 / 36 B; FP16 plans change only the plan (an override equal to the RVQ decoding gives the same K/V); pool workers return the serial results, without tensors |
@@ -445,6 +457,18 @@ The following choices fill places where the paper leaves details open.
 * **Stage 4 conditioning.** The master's global mode is set to the episode's handedness label, so that
   the plan matches the mode that the expert chunk realizes. The local mode is the master's own argmax,
   as at deployment.
+* **Native Stage B.** `stage_b_qp.c` evaluates the shares of Eq. (27), the margins and certificates of
+  Lemmas 12-15 and the projection of Eq. (34) for every agent of a team in one call, and the executor uses
+  it whenever it is available (`ExecutorConfig.backend = auto | native | torch`; the radius admission too).
+  The expressions follow `reciprocal_shares` and `solve_stage_b_qp` term by term, with the constants the
+  Python code forms passed in. With one active share the closed form of Lemma 18 runs the same breakpoint
+  sort; with several, warm-started Hildreth sweeps in the PyTorch row groups, the active-set polish with the
+  same KKT test, and enumeration of the active sets of size at most d as the exact backstop. Certificates,
+  routing, feasibility and the minimizer agree with the PyTorch path (to 4e-14 relative in the shares and
+  2e-12 in u; PyTorch's float64 sqrt is not correctly rounded on every build, so bitwise equality is not
+  possible); where the QP is infeasible only the verdict is compared, because the executor brakes. One
+  vehicle's tick (7 neighbours, 3 active shares) takes 0.03 ms (p50) including the Python call on a 2-core
+  CPU, about 10 µs of it in C, against 4.7 ms in eager PyTorch.
 * **Native Stage A.** P_t has 3H = 96 variables and every row touches at most two consecutive knots, so the
   rows are stored with one shared sparsity pattern (at most 6 nonzeros). `stage_a_qp.c` runs the same
   Hildreth sweeps as the PyTorch solver (same row order and stopping test). For the exact projection at the
@@ -573,9 +597,10 @@ The following choices fill places where the paper leaves details open.
 * **Section 7 hardware and simulator experiments.** The paper pre-registers Isaac Sim / Pegasus, PX4 SITL
   and HITL, Jetson latency and the ManiSkill3 / SAPIEN arm experiments. They are not part of this code.
   The lightweight simulators here stand in for them.
-* **Stage A.** With the native kernel, guidance of one team decision (8 clones, K = 2) takes about 4 ms on a
-  2-core CPU, 0.5 ms per clone, against about 480 ms in eager PyTorch. Without a C compiler the PyTorch path
-  is used and the 30 Hz clone budget does not hold.
+* **Stage A and Stage B.** With the native kernels, guidance of one team decision (8 clones, K = 2) takes about
+  4 ms on a 2-core CPU, 0.5 ms per clone, against about 480 ms in eager PyTorch, and Stage B of one vehicle
+  0.03 ms per tick against 4.7 ms. Without a C compiler the PyTorch path is used and the 30 Hz clone budget
+  does not hold.
 * **Trained T1 policy.** The full `ncp-l4` run finished on an NCP L4 in 3 h 15 min (commit 34b3f97;
   18,669,514 clone and 4,369,876 master parameters). Its first evaluation (20 episodes, N_a = 8, W1, with
   the first-release Stage A) gave SR 100% for V1 and V0 and 45% for IND (50% stalls, one episode with

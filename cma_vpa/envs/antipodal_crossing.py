@@ -456,8 +456,9 @@ class LearnedChunkPolicy:
             if self.nu is not None:
                 kw["nu"] = list(self.nu)
         t2 = time.perf_counter()
-        out = clone.decide(frames, s_t.to(dev), env.rel_goal_heading().float().to(dev), now, polytope=poly,
-                           lam0=self.lam, generator=self.g, guidance_kw=kw or None)
+        s_t, rel_goal = s_t.to(dev), env.rel_goal_heading().float().to(dev)
+        out = clone.decide(frames, s_t, rel_goal, now, polytope=poly, lam0=self.lam, generator=self.g,
+                           guidance_kw=kw or None)
         t3 = time.perf_counter()
         qp_ms = 0.0
         if out.guided is not None:
@@ -485,7 +486,7 @@ class LearnedChunkPolicy:
         tm["network_ms"].append((t3 - t2) * 1e3 - qp_ms)
         tm["decide_ms"].append((t4 - t0) * 1e3)
         if self.observer is not None:                 # after the timing: an observer's work is not the decision's
-            self.observer(frames, s_t, env.rel_goal_heading().float(), now, poly, kw)
+            self.observer(frames, s_t, rel_goal, now, poly, kw)      # the inputs the clone saw, on its device
         return {"A": A, "H_val": out.H_val.cpu(), "sigma_bar": out.sigma_bar.to(device="cpu", dtype=torch.float64),
                 "prim": out.primitive.cpu()}
 

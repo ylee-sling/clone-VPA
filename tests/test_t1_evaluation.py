@@ -125,3 +125,32 @@ def test_suite_plan_defaults_and_paired_seeds():
     args.legacy_row, args.with_expert, args.tight_cells = True, False, "none"
     keys = [c["key"] for c in demo.suite_plan(args)]
     assert keys == ["main", "diag"] and "V1_LEGACY" in demo.suite_plan(args)[0]["variants"]
+
+
+# ---------------------------------------------------------------------------
+# a failing loop is an error, not a stall
+# ---------------------------------------------------------------------------
+def test_an_episode_loop_failure_is_raised_not_a_quiet_stall(monkeypatch):
+    """If a loop of an episode raises (the H1 benchmark's shadow decision did, on a GPU), the episode raises at once
+    instead of letting the vehicles hover until T_max and reporting a stall."""
+    import asyncio
+    import time
+
+    import run_sitl_demo as demo
+
+    calls = {"n": 0}
+    decide = ExpertChunkPolicy.decide
+
+    def failing(self, now, nbrs=None):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("clone loop failed")
+        return decide(self, now, nbrs)
+
+    monkeypatch.setattr(ExpertChunkPolicy, "decide", failing)
+    args = demo.build_parser().parse_args(["--agents", "2", "--wind", "W0", "--t-max", "60"])
+    args.policy, args.stage_a, args.episodes, args.stall_window = "expert", False, 1, 0.0
+    t0 = time.perf_counter()
+    with pytest.raises(RuntimeError, match="clone loop failed"):
+        asyncio.run(demo.episode(args, 0))
+    assert calls["n"] == 3 and time.perf_counter() - t0 < 20.0      # stopped at the failure, not at T_max

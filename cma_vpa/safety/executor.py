@@ -58,6 +58,7 @@ from .fallback import BrakingFallback, fallback_envelope
 from .margins import ShareSet, reciprocal_shares
 from .params import DEFAULT_PARAMS, SafetyParams
 from .qp_solvers import StageBResult, solve_stage_b_qp, stage_b_fixed
+from . import native_qp
 
 __all__ = [
     "FLAG_FALLBACK",
@@ -119,6 +120,11 @@ class ExecutorConfig:
     compile:
         Run shares + Stage B through ``torch.compile`` (fixed neighbour-table
         shape; first tick pays the compilation, see :meth:`Executor.warmup`).
+    backend:
+        Stage-B implementation: ``"auto"`` (the native C kernel of
+        :func:`cma_vpa.safety.native_qp.stage_b` when it is available and
+        ``compile`` is off, PyTorch otherwise), ``"native"`` (required) or
+        ``"torch"``. ``CMA_VPA_NATIVE=0`` makes ``"auto"`` choose PyTorch.
     """
 
     safety: SafetyParams = DEFAULT_PARAMS
@@ -133,6 +139,7 @@ class ExecutorConfig:
     brake_on_neighbor: bool = True
     max_sweeps: int = 50
     compile: bool = False
+    backend: str = "auto"
 
 
 @dataclass
@@ -321,6 +328,22 @@ def _knot_kernel(dp_hat: Tensor, dv_hat: Tensor, D: Tensor, heard: Tensor, u_hat
 # ---------------------------------------------------------------------------
 # executor
 # ---------------------------------------------------------------------------
+def _use_native_stage_b(config: "ExecutorConfig", d: int, n_neighbors: int, dtype: torch.dtype,
+                        device: Optional[torch.device]) -> bool:
+    """Whether an executor runs Stage B in the native kernel (see :attr:`ExecutorConfig.backend`)."""
+    if config.backend not in ("auto", "native", "torch"):
+        raise ValueError(f"ExecutorConfig.backend must be auto, native or torch, not {config.backend!r}")
+    if config.backend == "torch" or (config.compile and config.backend == "auto"):
+        return False
+    cpu = device is None or torch.device(device).type == "cpu"
+    fits = dtype == torch.float64 and cpu and d <= 8 and n_neighbors + 2 * d <= 64
+    ok = fits and native_qp.available()
+    if config.backend == "native" and not ok:
+        why = "needs float64 on the CPU and N + 2d <= 64" if not fits else native_qp.status().reason
+        raise RuntimeError(f"ExecutorConfig.backend='native': the native Stage-B kernel is not usable ({why})")
+    return ok
+
+
 class Executor:
     """Batched 100 Hz executor implementing Algorithm 1 ``TICK``.
 
@@ -357,6 +380,7 @@ class Executor:
         self.events: List[FallbackEvent] = []
         self.tick_ms: List[float] = []
         self._kernel = torch.compile(_knot_kernel, dynamic=False) if config.compile else None
+        self._native = _use_native_stage_b(config, d, n_neighbors, dtype, device)
 
     # ------------------------------------------------------------------ chunks
     def publish_chunk(self, mask: Tensor, chunk: Chunk, now: float) -> None:
@@ -391,8 +415,16 @@ class Executor:
         return v, y, valid_now
 
     # ------------------------------------------------------------- Stage B
+    @property
+    def stage_b_backend(self) -> str:
+        """``"native"``, ``"compile"`` or ``"torch"``: the Stage-B implementation this executor runs."""
+        return "native" if self._native else ("compile" if self._kernel is not None else "torch")
+
     def _project(self, dp_hat: Tensor, dv_hat: Tensor, D: Tensor, heard: Tensor,
                  u_hat: Tensor) -> Tuple[ShareSet, StageBResult]:
+        if self._native:
+            return native_qp.stage_b(dp_hat, dv_hat, D, heard, u_hat, self.lam, self.cfg,
+                                     max_sweeps=self.config.max_sweeps)
         if self._kernel is not None:
             S, r = self._kernel(dp_hat, dv_hat, D, heard, u_hat, self.lam, self.cfg, self.config.max_sweeps)
             need = (r.n_active >= 2) & ~r.optimal
@@ -417,9 +449,10 @@ class Executor:
         """Admission test for candidate radii ``r_cand (B, C)``; returns ``(B, C)``."""
         C = r_cand.shape[-1]
         D = r_cand.unsqueeze(-1) + r_nbr.unsqueeze(1)                       # (B, C, N)
-        S = reciprocal_shares(dp_hat.unsqueeze(1).expand(-1, C, -1, -1),
-                              dv_hat.unsqueeze(1).expand(-1, C, -1, -1), D, self.cfg,
-                              heard=heard.unsqueeze(1).expand(-1, C, -1))
+        args = (dp_hat.unsqueeze(1).expand(-1, C, -1, -1), dv_hat.unsqueeze(1).expand(-1, C, -1, -1), D)
+        hc = heard.unsqueeze(1).expand(-1, C, -1)
+        S = native_qp.stage_b(*args, hc, None, None, self.cfg)[0] if self._native else \
+            reciprocal_shares(*args, self.cfg, heard=hc)
         return (S.admission | ~heard.unsqueeze(1)).all(-1)
 
     def admit_radius(self, r_req: Tensor, r_nbr: Tensor, dp_hat: Tensor, dv_hat: Tensor,

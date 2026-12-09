@@ -454,7 +454,9 @@ def reciprocal_shares(dp_hat: Tensor, dv_hat: Tensor, D: TensorLike = DEFAULT_PA
     e_p = cfg.e_p if e_p is None else e_p
     e_v = cfg.e_v if e_v is None else e_v
     A, U, Tc, lam = cfg.A_bar, cfg.U_bar, cfg.T_c, cfg.lambda_b
-    rho = torch.linalg.vector_norm(dp_hat, dim=-1)
+    # sqrt of the sum of squares (not linalg.vector_norm, whose rounding differs by an ulp): the native
+    # kernel evaluates the same expression, so both paths give bitwise identical shares
+    rho = torch.sqrt((dp_hat * dp_hat).sum(-1))
     m = (dp_hat * dv_hat).sum(-1)
     V2 = (dv_hat * dv_hat).sum(-1)
     V = torch.sqrt(V2)

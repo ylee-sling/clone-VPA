@@ -12,8 +12,10 @@ qp_solvers  Lemma 18 closed form, grouped Hildreth with exact polish (PDAS,
             Goldfarb-Idnani), Stage-B projection (Eq. 34).
 degg_flow   Stage A: polyhedron P_t and endpoint-projection guidance (Eq. 32-33,
             Lemmas 16-17, Algorithm 2 GUIDEDSOLVE).
-native_qp   C kernel of the Stage-A projection (sparse Hildreth sweeps, exact
-            KKT-certified projection), compiled on first use; PyTorch fallback.
+native_qp   C kernels of the Stage-A projection (sparse Hildreth sweeps, exact
+            KKT-certified projection) and of Stage B (shares, certificates,
+            Lemma 18, Hildreth with enumeration), compiled on first use;
+            PyTorch fallback.
 fallback    Jerk-optimal braking (Eq. 36) and its envelope (Prop. 9, Eq. 41).
 executor    100 Hz executor (Algorithm 1 TICK): blending, Stage B, fallback,
             radius admission, PX4 output and safety broadcast.

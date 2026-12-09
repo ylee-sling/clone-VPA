@@ -77,12 +77,13 @@ import statistics
 import time
 from typing import Callable, Dict, List, Optional
 
+import numpy as np
 import torch
 
 from cma_vpa.comm import DOWNLINK_SIZE, SAFETY_SIZE, UPLINK_SIZE
 from cma_vpa.envs import (YAW_RATE_SCALE, AntipodalCrossing, CrossingConfig, CrossingRunner, ExpertChunkPolicy,
                           LearnedChunkPolicy, LearnedMaster, ModeMaster, ReservationGate)
-from cma_vpa.safety import Chunk, ExecutorConfig
+from cma_vpa.safety import Chunk, ExecutorConfig, native_qp
 
 PRIO_MASTER, PRIO_DELIVERY, PRIO_CLONE, PRIO_EXECUTOR = 0, 1, 2, 3
 
@@ -119,6 +120,30 @@ class VirtualClock:
                 fut.set_result(None)
                 await asyncio.sleep(0)        # let the woken loop run until its next await
         self.stopped = True
+
+
+def start_loops(clock, *loops) -> list:
+    """Start the episode's loops as tasks; a loop that raises stops the clock at once, and its exception is
+    raised again by :func:`join_loops` (it would otherwise leave the vehicles hovering until T_max)."""
+    def guarded(fn):
+        async def run():
+            try:
+                await fn()
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                clock.stopped = True
+                raise
+        return run
+    return [asyncio.create_task(guarded(fn)()) for fn in loops]
+
+
+async def join_loops(tasks: list) -> None:
+    for t in tasks:
+        t.cancel()
+    for res in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+            raise res
 
 
 # ---------------------------------------------------------------------------
@@ -339,12 +364,10 @@ async def episode(args, seed: int) -> dict:
             n += 1
 
     wall = time.perf_counter()
-    tasks = [asyncio.create_task(c()) for c in (master_loop, clone_loop, executor_loop)]
+    tasks = start_loops(clock, master_loop, clone_loop, executor_loop)
     await asyncio.sleep(0)                    # every loop registers its first wake-up
     await clock.drive(args.t_max)
-    for t in tasks:
-        t.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await join_loops(tasks)                   # a loop that died raises here instead of ending as a quiet stall
     causes = {}
     for e in ex.events:
         causes[e.cause] = causes.get(e.cause, 0) + 1
@@ -464,12 +487,10 @@ async def episode_t2(args, seed: int) -> dict:
             n += 1
 
     wall = time.perf_counter()
-    tasks = [asyncio.create_task(c()) for c in (master_loop, clone_loop, executor_loop)]
+    tasks = start_loops(clock, master_loop, clone_loop, executor_loop)
     await asyncio.sleep(0)
     await clock.drive(env.cfg.max_episode_steps * Tc)
-    for t in tasks:
-        t.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await join_loops(tasks)
     ev = env.evaluate()
     iv = torch.cat(stats.pop("interventions")) if stats["active_ticks"] else torch.zeros(1, dtype=torch.float64)
     ticks = max(1, round(clock.now / Tc) + 1)
@@ -848,8 +869,8 @@ class H1Bench:
             self.single_timer.take()
             sync()
             t0 = time.perf_counter()
-            out = shadow.decide(frames[:1], s_t[:1], rel_goal[:1], now, polytope=sub, generator=self.g,
-                                guidance_kw=kw or None)
+            out = shadow.decide(frames[:1].to(self.dev), s_t[:1].to(self.dev), rel_goal[:1].to(self.dev), now,
+                                polytope=sub, generator=self.g, guidance_kw=kw or None)
             sync()
             wall = (time.perf_counter() - t0) * 1e3
             mods = self.single_timer.take()
@@ -859,9 +880,23 @@ class H1Bench:
         policy.observer = observer
         ex = runner.executor
         project = ex._project
+        self.stage_b_backend = ex.stage_b_backend
+        native = self.stage_b_backend == "native"
+        tbuf = np.zeros(2)
 
         def timed_project(dp_hat, dv_hat, D, heard, u_hat):
             # agent 0 alone, as its own executor would: the shares of Eq. (27), then the projection of Eq. (34)
+            if native:
+                t0 = time.perf_counter()
+                _, r1 = native_qp.stage_b(dp_hat[:1], dv_hat[:1], D[:1], heard[:1], u_hat[:1], ex.lam[:1], ex.cfg,
+                                          max_sweeps=ex.config.max_sweeps, timing=tbuf)
+                dt = (time.perf_counter() - t0) * 1e3
+                rec["stage_b"].append(dt)
+                rec["stage_b_shares"].append(float(tbuf[0]) * 1e3)      # inside the kernel
+                rec["stage_b_qp"].append(float(tbuf[1]) * 1e3)
+                if int(r1.n_active[0]) > 0:
+                    rec["stage_b_active"].append(dt)
+                return project(dp_hat, dv_hat, D, heard, u_hat)
             t0 = time.perf_counter()
             S1 = reciprocal_shares(dp_hat[:1], dv_hat[:1], D[:1], ex.cfg, heard=heard[:1])
             t1 = time.perf_counter()
@@ -897,6 +932,7 @@ class H1Bench:
 
         r = self.rec
         return {"device": str(self.dev), "K": K, "team_batch": batch, "decisions": len(r["single"]),
+                "stage_b_backend": getattr(self, "stage_b_backend", "torch"),
                 "single_clone": block(r["single"]), "team": block(r["team"]),
                 "stage_b_per_agent_ms": summary_quantiles(r["stage_b"]),
                 "stage_b_shares_ms": summary_quantiles(r["stage_b_shares"]),
@@ -910,8 +946,10 @@ class H1Bench:
         self.single_timer.remove()
 
 
-def benchmark_h1(args, cell_cfg: dict, episodes: int) -> dict:
-    """Run ``episodes`` V1 episodes of ``cell_cfg`` alone, instrumented by :class:`H1Bench` (one CPU thread)."""
+def benchmark_h1(args, cell_cfg: dict, episodes: int, min_decisions: int = 0) -> dict:
+    """V1 episodes of ``cell_cfg`` alone, instrumented by :class:`H1Bench` (one CPU thread): at least
+    ``episodes`` of them, more until ``min_decisions`` batch-one decisions are recorded (at most
+    ``max(episodes, 8)`` in all), so that the 99th-percentile bounds of H1 are decided."""
     clone, _, _ = load_networks(args.checkpoint, args.device)
     threads = torch.get_num_threads()
     torch.set_num_threads(1)                       # H1 states t_Pi^B on one CPU core
@@ -920,10 +958,16 @@ def benchmark_h1(args, cell_cfg: dict, episodes: int) -> dict:
     for k, v in {"policy": "learned", **cell_cfg, **T1_VARIANTS["V1"][1], "_bench": bench, "stall_window": 0.0}.items():
         setattr(a, k, v)
     try:
-        for k in range(episodes):
+        k = 0
+        while k < episodes or (len(bench.rec["single"]) < min_decisions and k < max(episodes, 8)):
             asyncio.run(episode(a, args.seed + 1000 + k))
             bench.finish_episode()
-        return bench.report(clone.solver.K, cell_cfg["agents"])
+            k += 1
+            if not bench.rec["single"] or not bench.rec["team"]:
+                raise RuntimeError("H1 benchmark: an episode ran without a recorded decision")
+        rep = bench.report(clone.solver.K, cell_cfg["agents"])
+        rep["episodes"] = k
+        return rep
     finally:
         bench.close()
         torch.set_num_threads(threads)
@@ -965,9 +1009,14 @@ def hypotheses_t1(by: Dict[tuple, dict], raw: Dict[tuple, List[dict]], h1: Optio
                      "T_dec": _verdict(ok1, under_p99),
                      "t_PiB_p99_ucb95_ms": sb["p99_ucb95"], "t_PiB_target_ms": 1.0, "t_PiB": _verdict(ok2, under_p99),
                      "t_PiB_qp_only_p99_ucb95_ms": h1["stage_b_qp_ms"]["p99_ucb95"],
+                     "stage_b_backend": h1.get("stage_b_backend", "torch"),
                      "note": f"measured on {h1['device']} with {h1['decisions']} batch-one decisions and "
-                             f"{sb['n']} Stage-B ticks of one vehicle in PyTorch eager mode on one CPU thread; the "
-                             "hypothesis is stated for the Jetson Orin Nano (TensorRT FP16, Stage B on one core)"}
+                             f"{sb['n']} Stage-B ticks of one vehicle on one CPU thread, "
+                             + ("Stage B in the native C kernel (the total includes the Python call; the split is "
+                                "timed inside the kernel)" if h1.get("stage_b_backend") == "native" else
+                                "Stage B in PyTorch eager mode")
+                             + "; the hypothesis is stated for the Jetson Orin Nano (TensorRT FP16, Stage B on one "
+                               "core)"}
     # -- H2 ------------------------------------------------------------------
     tight = [c["key"] for c in plan if c["key"].startswith("tight:")]
     h2 = {}
@@ -1196,8 +1245,12 @@ def markdown_t1(report: dict) -> str:
             lines.append(f"| {name} | {_f(sgl['p50'])} / {_f(sgl['p95'])} / {_f(sgl['p99'])} | {_f(sgl['p99_ucb95'])} | "
                          f"{_f(tm['p50'])} / {_f(tm['p95'])} / {_f(tm['p99'])} |")
         et = lat["executor_tick_team_ms"]
-        for key, name in (("stage_b_per_agent_ms", "**t_Pi^B** Stage B, one vehicle per tick"),
-                          ("stage_b_shares_ms", "  shares of Eq. (27)"), ("stage_b_qp_ms", "  projection of Eq. (34)"),
+        native = lat.get("stage_b_backend") == "native"
+        inside = " (inside the C kernel)" if native else ""
+        for key, name in (("stage_b_per_agent_ms", f"**t_Pi^B** Stage B, one vehicle per tick "
+                                                   f"({'native C kernel' if native else 'PyTorch'})"),
+                          ("stage_b_shares_ms", f"  shares of Eq. (27){inside}"),
+                          ("stage_b_qp_ms", f"  projection of Eq. (34){inside}"),
                           ("stage_b_per_agent_active_ms", "  t_Pi^B on ticks with an active share")):
             q = lat[key]
             team = (f"executor tick of the team {_f(et['p50'])} / {_f(et['p95'])} / {_f(et['p99'])}"
@@ -1262,9 +1315,10 @@ def eval_suite_t1(args) -> dict:
                   f"{_f(row['makespan_mean'])} s  active ticks {row['stage_b_active_ticks']}", flush=True)
     h1 = None
     if args.bench_episodes > 0:
-        print(f"[eval] H1 latency benchmark: {args.bench_episodes} V1 episode(s) of {plan[0]['label']}, alone",
+        print(f"[eval] H1 latency benchmark: V1 episodes of {plan[0]['label']} alone, at least "
+              f"{args.bench_episodes} and until {args.bench_decisions} batch-one decisions",
               flush=True)
-        h1 = benchmark_h1(args, plan[0]["cfg"], args.bench_episodes)
+        h1 = benchmark_h1(args, plan[0]["cfg"], args.bench_episodes, args.bench_decisions)
     wall = time.perf_counter() - t0
     prof = meta.get("profile") or {}
     report = {"suite": "t1", "checkpoint": os.path.abspath(args.checkpoint), "seed": args.seed,
@@ -1350,7 +1404,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="suite: comma-separated cells where the barrier is challenged harder (S1): n8w2 "
                          "(N=8, W2), n12w1 (N=12, W1, zero-shot team size), or none")
     ap.add_argument("--bench-episodes", type=int, default=2,
-                    help="suite: V1 episodes of the isolated H1 latency benchmark (0 = skip)")
+                    help="suite: V1 episodes of the isolated H1 latency benchmark, at least (0 = skip)")
+    ap.add_argument("--bench-decisions", type=int, default=400,
+                    help="suite: the benchmark adds episodes (up to 8) until this many batch-one decisions are "
+                         "recorded; a one-sided 95%% bound of a 99th percentile needs 299")
     ap.add_argument("--legacy-row", action="store_true",
                     help="suite: add V1_LEGACY, the Stage A of the first release, as an audit reference")
     ap.add_argument("--stall-window", type=float, default=None,
