@@ -14,7 +14,7 @@
 #   bash scripts/setup_and_run_ncp_l4.sh smoke     # end-to-end smoke run on the GPU + evaluation suite
 #   bash scripts/setup_and_run_ncp_l4.sh train     # full ncp-l4 run in a tmux session (resumable)
 #   bash scripts/setup_and_run_ncp_l4.sh status    # progress of the full run
-#   bash scripts/setup_and_run_ncp_l4.sh eval      # trained-network evaluation suite, in a tmux session
+#   bash scripts/setup_and_run_ncp_l4.sh eval      # T1 hypothesis readouts (H1-H4, S1-S3), in a tmux session
 #   bash scripts/setup_and_run_ncp_l4.sh all       # check, install, build, test, smoke, train
 #
 # Long jobs (train, eval) run in tmux. Started outside tmux, the script opens a detached session
@@ -27,7 +27,10 @@
 #   RUN_DIR    run directory on the block device                  (default runs/t1_ncp_l4)
 #   DATA_DIR   shard directory; /dev/shm keeps it in RAM          (default /dev/shm/cma_vpa_t1)
 #   VENV       virtual environment                                (default .venv)
-#   EPISODES   episodes per cell of the evaluation suite          (default 20)
+#   EPISODES   episodes per variant of the main evaluation cell   (default 20; R0 and the other cells
+#              use fewer, see run_sitl_demo.py --help)
+#   EVAL_WORKERS  worker processes of the evaluation suite         (default 0: min(7, CPUs - 1) on a GPU)
+#   EVAL_EXTRA    extra arguments for the suite, e.g. EVAL_EXTRA="--legacy-row --episodes-tight 10"
 #   TORCH_INDEX_URL  wheel index for PyTorch, if the default CUDA build does not match the driver
 #              (pick the build for the driver shown by nvidia-smi: https://pytorch.org/get-started/locally/)
 #   EXTRA      extra arguments for run_t1_training.py, e.g. EXTRA="--s1-steps 40000 --seed 1"
@@ -46,11 +49,13 @@ RUN_DIR="${RUN_DIR:-runs/t1_ncp_l4}"
 DATA_DIR="${DATA_DIR:-/dev/shm/cma_vpa_t1}"
 VENV="${VENV:-.venv}"
 EPISODES="${EPISODES:-20}"
+EVAL_WORKERS="${EVAL_WORKERS:-0}"
+EVAL_EXTRA="${EVAL_EXTRA:-}"
 EXTRA="${EXTRA:-}"
 SMOKE_DIR="${SMOKE_DIR:-runs/smoke_ncp_l4}"
 TMUX_SESSION="${TMUX_SESSION:-cma-vpa-t1}"
 # settings handed to the script when it is started again inside a new tmux session
-PASS_VARS=(RUN_DIR DATA_DIR VENV EPISODES EXTRA SMOKE_DIR TMUX_SESSION TORCH_INDEX_URL)
+PASS_VARS=(RUN_DIR DATA_DIR VENV EPISODES EVAL_WORKERS EVAL_EXTRA EXTRA SMOKE_DIR TMUX_SESSION TORCH_INDEX_URL)
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -136,7 +141,8 @@ step_smoke() {
     rm -rf "$SMOKE_DIR"
     # --amp bf16 exercises the mixed-precision path of the full run on the tiny networks
     python run_t1_training.py --profile smoke --out "$SMOKE_DIR" --amp bf16
-    python run_sitl_demo.py --checkpoint "$SMOKE_DIR/bundle.pt" --eval-suite t1 --episodes 2 --t-max 15
+    python run_sitl_demo.py --checkpoint "$SMOKE_DIR/bundle.pt" --eval-suite t1 --episodes 2 --episodes-r0 1 \
+        --episodes-diag 1 --episodes-tight 1 --bench-episodes 1 --t-max 15 --workers "$EVAL_WORKERS"
     echo "smoke run complete: $SMOKE_DIR/summary.json, $SMOKE_DIR/eval_t1/eval_t1.md"
     echo "(the smoke networks are tiny and barely trained; this run checks the wiring, not flight quality)"
 }
@@ -237,9 +243,10 @@ step_eval() {
     activate
     [ -f "$RUN_DIR/bundle.pt" ] || die "no bundle in $RUN_DIR yet (training still running? see: $0 status)"
     in_tmux_or_launch eval "$TMUX_SESSION-eval" "$RUN_DIR/eval.log" || return 0
-    say "trained-network evaluation suite, $EPISODES episodes per cell"
+    say "trained-network evaluation suite T1 (H1-H4, S1-S3), $EPISODES episodes per main variant"
+    # shellcheck disable=SC2086  # EVAL_EXTRA holds several arguments
     run_logged "$RUN_DIR/eval.log" python run_sitl_demo.py --checkpoint "$RUN_DIR/bundle.pt" --eval-suite t1 \
-        --episodes "$EPISODES" --with-expert
+        --episodes "$EPISODES" --with-expert --workers "$EVAL_WORKERS" $EVAL_EXTRA
     echo "report: $RUN_DIR/eval_t1/eval_t1.md and eval_t1.json"
 }
 
@@ -253,5 +260,5 @@ case "${1:-}" in
     status)  step_status ;;
     eval)    step_eval ;;
     all)     step_check; step_install; step_build; step_test; step_smoke; step_train ;;
-    *)       sed -n '5,41p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *)       sed -n '5,44p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

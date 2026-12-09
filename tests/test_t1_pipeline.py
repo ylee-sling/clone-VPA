@@ -32,6 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import run_sitl_demo  # noqa: E402
+from cma_vpa.comm.packet import DownlinkPacket  # noqa: E402
 import cma_vpa.safety.degg_flow as degg_flow  # noqa: E402
 import cma_vpa.safety.margins as margins  # noqa: E402
 import cma_vpa.safety.native_qp as native_qp  # noqa: E402
@@ -734,28 +735,121 @@ def test_learned_master_resets_sequence_state_between_missions(staged):
     assert master.seq == 0 and master.uplink_filter.accept(0, 1)
 
 
-def test_eval_suite_t1_writes_json_and_markdown(run_dir, tmp_path):
+def test_eval_suite_t1_writes_the_hypothesis_report(run_dir, tmp_path):
     out, _ = run_dir
     report = run_sitl_demo.main(["--checkpoint", str(out / "bundle.pt"), "--eval-suite", "t1", "--episodes", "1",
-                                 "--t-max", "0.6", "--eval-out", str(tmp_path)])
+                                 "--episodes-r0", "1", "--episodes-diag", "1", "--episodes-tight", "1",
+                                 "--tight-cells", "n8w2", "--bench-episodes", "1", "--workers", "1", "--t-max",
+                                 "0.6", "--with-expert", "--eval-out", str(tmp_path)])
     rows = report["results"]
-    assert [(r["scenario"], r["variant"]) for r in rows] == [
-        (s, v) for s in ("T1 N=8 W1", "N=2 exact antipodal W0") for v in ("V1", "V0", "IND")]
-    need = ("SR", "CR", "d_min_min", "makespan_mean", "T_dec_ms_p50", "network_ms_p50", "stage_a_qp_ms_p50",
-            "stage_a_qp_ms_p95", "stage_b_intervention_mean", "stage_b_intervention_p95", "fallback_rate",
-            "fallback_onsets", "stall_rate", "max_latent_payload_bytes")
+    cells = [(r["cell"], r["variant"]) for r in rows]
+    assert cells == [("T1 N=8 W1", v) for v in ("V1", "V0", "IND", "V1_FP16", "V1_FRESH", "EXP", "R0")] + \
+        [("N=2 exact antipodal W0", v) for v in ("V1", "V0", "IND")] + [("T1 N=8 W2", v) for v in ("V1", "V0")]
+    need = ("SR", "CR", "CR_ucb95", "CR_feasible", "episodes_stage_b_feasible", "stall_rate", "d_min_min",
+            "makespan_mean", "stage_b_intervention_mean", "stage_b_intervention_p95", "stage_b_active_ticks",
+            "stage_b_active_fraction", "stage_b_intervention_active_median", "fallback_onsets",
+            "fallback_in_envelope_fraction", "psi0_min_before_fallback", "psi1_min_before_fallback", "rms_jerk",
+            "switch_disc_median", "switch_disc_blend_median", "max_uplink_bytes", "max_downlink_bytes")
+    by = {(r["cell"], r["variant"]): r for r in rows}
     for r in rows:
-        assert all(k in r for k in need), r["variant"]
-        assert r["episodes"] == 1 and 0.0 <= r["SR"] <= 1.0 and r["CR"] == 0.0
-        assert r["network_ms_p50"] > 0
-    by = {(r["scenario"], r["variant"]): r for r in rows}
-    for s in ("T1 N=8 W1", "N=2 exact antipodal W0"):
-        assert by[(s, "V0")]["stage_a_qp_ms_p50"] == 0.0 and by[(s, "V1")]["stage_a_qp_ms_p50"] > 0.0
-        assert by[(s, "V1")]["max_latent_payload_bytes"] == 36 and by[(s, "IND")]["max_latent_payload_bytes"] <= 35
-        # identical initial states across variants (paired comparison)
-        assert by[(s, "V1")]["per_episode"][0]["seed"] == by[(s, "IND")]["per_episode"][0]["seed"]
+        assert all(k in r for k in need), (r["cell"], r["variant"])
+        assert r["episodes"] == 1 and r["CR"] == 0.0 and r["episodes_stage_b_feasible"] == 1
+        assert r["per_episode"][0]["seed"] == report["seed"]                    # paired seeds in every cell
+    v1, v0 = by[("T1 N=8 W1", "V1")], by[("T1 N=8 W1", "V0")]
+    assert v1["stage_a_qp_ms_p50"] > 0.0 and v0["stage_a_qp_ms_p50"] == 0.0
+    assert v1["max_downlink_bytes"] == 36 and v1["max_uplink_bytes"] == 35
+    assert by[("T1 N=8 W1", "IND")]["max_downlink_bytes"] == 0                 # no master, no downlink
+    clone, _, _ = run_sitl_demo.load_networks(str(out / "bundle.pt"))
+    assert by[("T1 N=8 W1", "V1_FP16")]["plan_bytes_out_of_band"] == 2 * clone.cfg.bus_dim
+    assert by[("T1 N=8 W1", "R0")]["gate_max_inside"] <= 1
+    # the committed prefix is pinned under V1: what is left at a switch is the interpolation between the grids
+    assert v1["switch_disc_median"] < 0.5 * v0["switch_disc_median"]
+    H = report["hypotheses"]
+    assert set(H) == {"H1", "H2", "H3", "H4", "S1", "S2", "S3"}
+    assert H["H4"]["payload"] == "pass" and H["H4"]["max_downlink_bytes"] == 36
+    assert H["H1"]["T_dec"].startswith("underpowered")                         # too few decisions for a p99 bound
+    assert H["H2"]["T1 N=8 W1"]["ucb_at_most_0.1pct"].startswith("underpowered")
+    assert H["H2"]["T1 N=8 W1"]["zero_collisions_when_feasible"] == "pass"
+    h1 = report["h1"]
+    assert h1["decisions"] > 10 and h1["single_clone"]["T_dec"]["p50"] > 0 and h1["team_batch"] == 8
+    assert h1["stage_b_per_agent_ms"]["n"] > 50
+    assert h1["stage_b_per_agent_ms"]["p50"] >= h1["stage_b_qp_ms"]["p50"] > 0
+    t = h1["single_clone"]
+    assert t["T_dec"]["p50"] == pytest.approx(t["t_E"]["p50"] + t["t_h_plus_t_P"]["p50"] + t["K_t_v"]["p50"]
+                                              + t["K_t_PiA"]["p50"], rel=0.5)
     saved = json.loads((tmp_path / "eval_t1.json").read_text())
-    assert saved["suite"] == "t1" and len(saved["results"]) == 6 and saved["bundle"]["stage"] == 5
-    assert len(saved["comparisons"]) == 4 and saved["variants"].keys() == {"V1", "V0", "IND"}
+    assert saved["suite"] == "t1" and len(saved["results"]) == 12 and saved["bundle"]["stage"] == 5
+    assert saved["hypotheses"]["H4"]["payload"] == "pass"
     md = (tmp_path / "eval_t1.md").read_text()
-    assert md.count("\n| ") >= 7 and "Stage-A QP" in md and "| T1 N=8 W1 | V1 |" in md and "S3" in md
+    for part in ("| T1 N=8 W1 | V1 |", "## Hypotheses", "**H2", "**H3", "**H4", "**S1", "**S2", "**S3",
+                 "Latency budget (Table 7)", "T_dec** (Table 7)"):
+        assert part in md, part
+
+
+def _tensors_in(v) -> int:
+    if torch.is_tensor(v):
+        return 1
+    if isinstance(v, dict):
+        return sum(_tensors_in(x) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return sum(_tensors_in(x) for x in v)
+    return 0
+
+
+def test_eval_suite_workers_return_the_in_process_results(run_dir):
+    """The suite's process pool returns NumPy and plain values only, and the same episodes as the serial path."""
+    out, _ = run_dir
+    args = run_sitl_demo.build_parser().parse_args(["--checkpoint", str(out / "bundle.pt"), "--agents", "2",
+                                                    "--wind", "W0", "--t-max", "0.5", "--device", "cpu"])
+    args.policy, args.stage_a, args.stall_window, args.episodes = "learned", True, 0.0, 1
+    jobs = [{"cell": "c", "variant": "V1", "seed": s, "args": vars(args)} for s in (0, 1)]
+    par = run_sitl_demo.run_suite_jobs(jobs, 2, args.checkpoint, "cpu")
+    ser = run_sitl_demo.run_suite_jobs(jobs, 1, args.checkpoint, "cpu")
+    for a, b in zip(par, ser):
+        assert _tensors_in(a) == 0 and _tensors_in(b) == 0
+        assert isinstance(a["_iv"], np.ndarray) and a["_iv"].dtype == np.float64
+        ForkingPickler.dumps(a)
+        assert a["seed"] == b["seed"] and a["decisions"] == b["decisions"] and a["d_min"] == pytest.approx(b["d_min"])
+        assert np.allclose(a["_iv"], b["_iv"])
+
+
+def test_unquantized_plans_replace_only_the_plan_of_a_downlink(staged):
+    """V1_FP16 (H4): the plan vector comes out of band; mode token, milestone and validity still from the packet."""
+    import copy
+
+    out, cfg, data, clone0, master0 = staged
+    clone, master = copy.deepcopy(clone0), copy.deepcopy(master0)
+    N = 3
+    g = torch.Generator().manual_seed(0)
+    zg = torch.randn(N, 2, cfg.latent_dim, generator=g)
+    c_text = torch.randn(1, cfg.text_dim, generator=g)
+    z_now = torch.randn(N, cfg.latent_dim, generator=g)
+
+    def delivered(plan_override=None):
+        clone.reset_mission(c_text, milestone_latents=zg)
+        clone.last_z = z_now.clone()
+        if plan_override is not None:
+            clone.on_downlink(msgs, 0.01, plan_override=plan_override)
+        else:
+            clone.on_downlink(msgs, 0.01)
+        assert bool(clone.bridge.valid(0.02).all())
+        return clone.bridge.read(0.02), clone.u_M.clone(), clone.tracker.m.clone()
+
+    clone.reset_mission(c_text, milestone_latents=zg)
+    clone.last_z = z_now.clone()
+    lm = LearnedMaster(master, clone.rvq, clone.c_tilde, clone.tracker.active(clone.milestones),
+                       generator=torch.Generator().manual_seed(1))
+    msgs = lm.cycle(clone.uplinks(0.0), 0.0, clone.agent_ids, [1] * N)
+    assert len(msgs) == N and all(len(m) == 36 for m in msgs) and lm.last_plan.shape == (N, cfg.bus_dim)
+    kv_rvq, mode_rvq, mil_rvq = delivered()
+    kv_fp16, mode_fp16, mil_fp16 = delivered(lm.last_plan.half().float())
+    assert torch.equal(mode_rvq, mode_fp16) and torch.equal(mil_rvq, mil_fp16)      # from the packet either way
+    assert any(not torch.allclose(a, b) for a, b in zip(kv_rvq.K, kv_fp16.K))      # another plan reached the bridge
+    # an override equal to the RVQ decoding of the packets gives the same keys and values as the packets
+    codes = torch.stack([torch.tensor(list(DownlinkPacket.unpack(m).code), dtype=torch.uint8) for m in msgs])
+    ids = [DownlinkPacket.unpack(m).agent_id for m in msgs]
+    plan = torch.zeros(max(ids) + 1, cfg.bus_dim)
+    plan[ids] = clone.rvq.decode(codes).float().cpu()
+    kv_same, _, _ = delivered(plan)
+    assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(kv_rvq.K, kv_same.K))
+    assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(kv_rvq.V, kv_same.V))

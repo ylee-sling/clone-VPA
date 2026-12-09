@@ -189,6 +189,12 @@ class ChunkSlots:
 class ClonePolicy(nn.Module):
     """All clone networks plus the per-agent runtime state of DECIDE / ONDOWNLINK (batched over agents)."""
 
+    #: Apply the velocity attenuation ``alpha(sigma_bar)`` to the endpoint before
+    #: the last Stage-A projection (``True``), so that the published chunk lies in
+    #: ``P_t`` with its pinned knots; ``False`` scales the guided chunk afterwards,
+    #: as Algorithm 1 line 19 is written (the first release).
+    attenuation_in_guidance: bool = True
+
     CHAIN = ("E_psi", "pi_phi_h", "P_omega", "v_theta")
 
     def __init__(self, cfg: CloneConfig = CloneConfig(), safety: SafetyParams = DEFAULT_PARAMS):
@@ -338,12 +344,15 @@ class ClonePolicy(nn.Module):
 
     # ------------------------------------------------------------------ ONDOWNLINK
     @torch.no_grad()
-    def on_downlink(self, messages: Sequence[bytes], now: float) -> Tensor:
+    def on_downlink(self, messages: Sequence[bytes], now: float, plan_override: Optional[Tensor] = None) -> Tensor:
         """Algorithm 1 lines 8-10 for a batch of raw downlinks; returns the mask of agents updated.
 
         Each message is CRC- and sequence-checked; the plan is decoded and the
         K/V of its six plan tokens are computed **here**, once, and written to the
         bridge double buffer together with the receiver-clock expiry time.
+        ``plan_override (n_ids, d_pi)``, indexed by agent id, replaces the RVQ
+        decoding of the plan (ablation A8 / Hypothesis H4: unquantized plans);
+        the mode token, milestone and validity still come from the packet.
         """
         B, dev = self.B, self.u_M.device
         upd = torch.zeros(B, dtype=torch.bool, device=dev)
@@ -372,7 +381,15 @@ class ClonePolicy(nn.Module):
         self.u_M = torch.where(upd, mode, self.u_M)
         self.tracker.assign(mil, upd)
         if bool(valid_msg.any()):
-            pi_hat = self.rvq.decode(codes)
+            if plan_override is None:
+                pi_hat = self.rvq.decode(codes)
+            else:
+                ids = torch.full((B,), -1, dtype=torch.long)
+                for a, k in self._row.items():
+                    ids[k] = a
+                pi_hat = torch.zeros(B, plan_override.shape[-1], dtype=torch.float32, device=dev)
+                have = (ids >= 0) & (ids < plan_override.shape[0])
+                pi_hat[have.to(dev)] = plan_override[ids[have]].to(device=dev, dtype=torch.float32)
             zg = self.tracker.active(self.milestones)
             tokens = self.plan_tokens(pi_hat.to(zg.dtype), self.u_M, zg)
             self.bridge.write(valid_msg, tokens, until)
@@ -424,6 +441,7 @@ class ClonePolicy(nn.Module):
             u_t = PrimitiveSelector.select(logits)
             pred = self.predictor(z_t, self.prim_emb(u_t), self.a_bar)                 # 3
             sigma_bar = self.filter.update(pred.sigma)
+            alpha = self.filter.attenuation(sigma_bar)
             xi = self.noise.draw(u_t, self.u_M, generator, dtype=z_t.dtype)
             e_t = self.conditioning(u_t, z_t, pred.z_hat, s_t.to(z_t.dtype), g_t, self.c_tilde, self.u_M)
             kv = self.bridge.read(now)
@@ -431,8 +449,11 @@ class ClonePolicy(nn.Module):
             if polytope is None:
                 A = self.solver.sample(e_t, kv, xi)                                    # 4 .. K + 3
             else:
-                guided = self.solver.guided_sample(e_t, kv, xi.to(polytope.h), polytope,
-                                                   lam0=lam0, **(guidance_kw or {}))
+                # attenuation enters before the last projection, so the published chunk lies in P_t
+                gkw = dict(guidance_kw or {})
+                if self.attenuation_in_guidance:
+                    gkw.setdefault("final_scale", alpha.to(polytope.h))
+                guided = self.solver.guided_sample(e_t, kv, xi.to(polytope.h), polytope, lam0=lam0, **gkw)
                 A = guided.A.to(z_t)
         finally:
             for h in handles:
@@ -442,10 +463,10 @@ class ClonePolicy(nn.Module):
         if self._kv_calls:
             raise RuntimeError(f"bridge K/V recomputed {self._kv_calls} times inside a decision")
         A_raw = A.clamp(-1.0, 1.0)
-        alpha = self.filter.attenuation(sigma_bar)
         A_out = A_raw.clone()
-        n_att = self.cfg.attenuate_channels
-        A_out[..., :n_att] = A_out[..., :n_att] * alpha.view(-1, 1, 1)
+        if guided is None or not self.attenuation_in_guidance:   # else attenuated inside GUIDEDSOLVE (final_scale)
+            n_att = self.cfg.attenuate_channels
+            A_out[..., :n_att] = A_out[..., :n_att] * alpha.view(-1, 1, 1)
         H_val = self.filter.validity(sigma_bar)
         r_eff = torch.clamp(self.safety.r_s * torch.exp(self.safety.kappa_sigma * sigma_bar), max=self.safety.r_max)
         if publish:

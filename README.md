@@ -91,6 +91,9 @@ clone-VPA/
 │   │   ├── executor.py          100 Hz TICK (Algorithm 1), radius admission, PX4 setpoints
 │   │   └── arm_barrier.py       Remark 1: collision-sphere kinematics, drift bound in e_a, twist-space
 │   │                            Stage B, twist braking and the 100 Hz arm executor
+│   ├── evaluation/
+│   │   └── stats.py             Section 7.6 statistics: Clopper-Pearson and Wilson bounds, order-statistic
+│   │                            p99 bound, paired bootstrap
 │   ├── training/
 │   │   ├── losses.py            VICReg (Eq. 8), SIGReg, JEPA, CFM (Eq. 17), bus, master and policy losses
 │   │   ├── data.py              Expert-episode collection, storage, rendering, samplers
@@ -107,12 +110,12 @@ clone-VPA/
 │       ├── quadrotor_sim.py     Disturbed double integrator, zero-order hold at 10 ms, W0/W1/W2 wind (Dryden)
 │       ├── render.py            Procedural RGB-D cameras: T1 front camera, z-buffered sphere renderer for T2
 │       ├── expert.py            Privileged team expert with shared passing handedness, labelling rules
-│       ├── antipodal_crossing.py  Task T1 and its multi-rate closed-loop runner
+│       ├── antipodal_crossing.py  Task T1, its multi-rate closed-loop runner, the R0 reservation gate
 │       ├── dual_arm_sim.py      Panda kinematics (modified DH, Jacobian, DLS IK) and the twist-controlled
 │       │                        dual-arm simulator (100 Hz, zero-order hold)
 │       └── dual_arm_assembly.py Task T2 with a ManiSkill3-style API, expert, role-order master, runner,
 │                                pd_ee_delta_pose conversion
-├── tests/                       196 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
+├── tests/                       221 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
 ├── run_sitl_demo.py             asyncio master / clone / executor loops on a virtual clock (T1 and T2);
 │                                trained-network evaluation with --checkpoint and --eval-suite t1
 ├── run_t1_training.py           one-command T1 training: expert collection and Stages 1-5 (smoke, ncp-l4)
@@ -127,7 +130,7 @@ clone-VPA/
 ## Quick start
 
 ```bash
-python -m pytest                          # 196 tests (195 run, 1 opt-in), about 2 minutes on a 2-core CPU
+python -m pytest                          # 221 tests (220 run, 1 opt-in), about 4 minutes on a 2-core CPU
 
 # Task T1: antipodal crossing
 python run_sitl_demo.py                                   # N_a = 8, wind W1, master joint mode
@@ -236,19 +239,56 @@ starting point that has not been run on an L4 yet (see Status).
 #### Trained-network evaluation
 
 With `--checkpoint`, `run_sitl_demo.py` replaces the privileged expert by the trained master and clones,
-behind the same 35 / 36 / 22-byte packets and the same CBF-DeGG-Flow layer. `--eval-suite t1` runs three
-variants on T1 (N_a = 8, W1) and on the exact two-vehicle antipodal standoff, with the same seeds for every
-variant, and writes `eval_t1.json` and `eval_t1.md`:
+behind the same 35 / 36 / 22-byte packets and the same CBF-DeGG-Flow layer. `--eval-suite t1` produces the
+pre-registered readouts of Section 7.5 from one bundle, without retraining. Every variant of a cell runs
+on the same seeds.
 
-| Variant | Setting |
-|---|---|
-| V1 | K = 2, Stage A and Stage B, joint mode sampled by the master |
-| V0 | ν_k = 0: Stage B only (criterion S1) |
-| IND | every clone samples its mode alone and receives the null plan (Proposition 7, criterion S3) |
+| Variant | Setting | Readout |
+|---|---|---|
+| V1 | K = 2, Stage A and Stage B, joint mode sampled by the master | all |
+| V0 | ν_k = 0: Stage B only | S1 |
+| IND | every clone samples its mode alone and receives the null plan (Proposition 7) | S3, H2 reference |
+| R0 | V1 behind a serialized reservation: one vehicle at a time in the 5 m conflict sphere, first come, first served | H3 |
+| V1_FP16 | V1 with the plan vector unquantized (FP16, out of band); mode token and milestone in the 36-byte downlink | H4 |
+| V1_FRESH | V1 with fresh flow noise at every decision | S2 |
+| V1_LEGACY (`--legacy-row`) | the Stage A of the first release (see Implementation notes) | audit |
+| EXP (`--with-expert`) | privileged expert with the master's mode token | reference |
 
-The table reports success rate, collision rate, stall rate, d_min, makespan, T_dec (network, P_t
-construction and Stage-A QP), Stage-B intervention (mean and p95) and the fallback rate.
-`--with-expert` adds the privileged expert as a reference row.
+The cells are:
+
+* T1 with N_a = 8 and W1: V1, V0, IND, V1_FP16 and V1_FRESH with `--episodes` each, and R0 with a quarter
+  as many on the same seeds.
+* The exact two-vehicle antipodal standoff: V1, V0 and IND.
+* Two tighter cells for S1, where nominal paths challenge the barrier more: N_a = 8 in W2, and N_a = 12 in
+  W1, a team size not seen in training (`--tight-cells n8w2,n12w1`, V1 and V0 with a quarter of
+  `--episodes` each). The speed limit v_h is not a factor: it sets the expert's cruise speed, while trained
+  clones fly at the speed they learned.
+
+After the episodes, an isolated benchmark (H1) runs V1 episodes alone. A batch-one copy of the clone
+replays agent 0's inputs and its own P_t at every decision, and Stage B of one vehicle is timed on one CPU
+thread.
+
+The report (`eval_t1.json`, `eval_t1.md`) gives, per cell and variant:
+
+* SR, CR with its one-sided 95% Clopper–Pearson bound, CR among the episodes in which Stage B stayed
+  feasible, the stall rate, d_min and makespan;
+* Stage-B intervention over all ticks (mean, p95) and over active ticks (count, fraction, median);
+* fallback onsets, the fraction that began inside Eq. (41), and ψ0 / ψ1 minima before the first fallback;
+* RMS jerk, the velocity discontinuity at chunk switches, and the bus payloads.
+
+It then gives one verdict per hypothesis: pass, FAIL, *underpowered* (the sample cannot decide the bound:
+a p99 bound needs 299 samples, the 0.1% collision bound 2,995 collision-free episodes) or n/a with the
+reason. It also lists the V1/R0 makespan ratio with paired-bootstrap 95% intervals, every collision episode
+with its first fallback onset, and the latency budget of Table 7 for one clone and for the team. The suite
+exits with status 1 if a bus message exceeds its payload (H4).
+
+Episodes run in spawned worker processes (`--workers`, default min(7, CPUs − 1) on a GPU host) that return
+NumPy arrays and plain values. An episode in which the vehicles still flying get less than 0.5 m closer to
+their goals in 10 s ends as a stall instead of running to T_max = 60 s (`--stall-window`, 0 turns it off).
+`--episodes 20 --with-expert` runs 175 episodes and 2 benchmark episodes. On a 2-core CPU with tiny networks,
+23 episodes take about 2 minutes; on the L4 server (8 vCPUs, 7 workers) we expect 5 to 6 minutes, which has
+not been measured yet. `--episodes-r0`, `--episodes-diag`, `--episodes-tight` and `--bench-episodes`
+(0 skips the benchmark) set the other counts.
 
 #### Stage scripts
 
@@ -295,6 +335,9 @@ Adapting `training/data.py` to these records is the remaining step for a trained
 | Table 9 | Barrier, margins, Theorem 1 | Reproduced in `tests/test_safety.py`, including λ_min = 1.261, α1''(0) = −79.86 and R_com = 29.864 m |
 | Section 4.8 | Five steps per stage | No NaN; frozen modules bit-identical and without gradients; checkpoint reload deterministic; no barrier call in any loss |
 | Lemma 17, Algorithm 2 | Native Stage A against the PyTorch solver (`tests/test_native_qp.py`) | Hildreth sweeps agree to 1e-10; exact projection agrees with the PyTorch polish and with a brute-force active-set reference; terminal chunk in P_t; empty P_t reported by both; under 2 ms per clone and more than 5× faster (asserted) |
+| Prop. 6 | Stage A against Stage B (`tests/test_stage_ab_consistency.py`) | 27 guided two-neighbour encounters on both backends: Stage-B intervention at knot 0 at most 1e-10 (the first-release construction: above 1 m/s² in all 27, up to 16.9 m/s²); closed loop with N_a = 4 without intervention or fallback; Lemma 17(c) holds with the pinned prefix |
+| Section 7.6 | Statistics and R0 (`tests/test_t1_evaluation.py`) | Clopper–Pearson bound solves the binomial tail (0.083% at 3,600 episodes); the p99 order-statistic bound needs 299 samples and covers; paired bootstrap; R0 admits one vehicle at a time, each once |
+| Section 7.5 | Evaluation suite (`tests/test_t1_pipeline.py`) | Every cell and variant and a verdict for H1–H4 and S1–S3; payloads 35 / 36 B; FP16 plans change only the plan (an override equal to the RVQ decoding gives the same K/V); pool workers return the serial results, without tensors |
 | Section 4.8 | End-to-end run (`tests/test_t1_pipeline.py`) | Shards round-trip bit-exactly; batches equal the reference loaders; every stage loss falls; freezing order and stored statistics hold; Stage 4 output is unchanged when all later and target-encoder latents are destroyed; barrier entry points raise if called in Stages 1–4; closed-loop S_t equals the recorded training input |
 
 ### Task T2 (`tests/test_dual_arm.py`)
@@ -423,6 +466,43 @@ The following choices fill places where the paper leaves details open.
 * **Learned runtime.** A reused master resets its sequence filter at the start of a mission; without the
   reset it rejected the uplinks of the next mission as old. `--mode independent` with trained clones samples
   one mode per clone and issues the null plan; before, it only removed the master.
+* **Stage A / Stage B consistency (Proposition 6).** The first L4 bundle showed an S1 reversal: V1
+  intervened more than V0 (all-tick mean 0.103 vs 0.029 m/s², active-tick median 11.3 vs 5.1 m/s²). The
+  first release built P_t so that the projected chunk could disagree with what Stage B enforces. Four
+  changes make them agree:
+  1. *Committed prefix.* Knot 0 is pinned to v̂, and the knots still in flight until the chunk switch
+     (latency) are pinned to the executed reference. Before, knot 0 was free, so the minimum-norm
+     projection could satisfy g^T(v_1 − v_0)/Δ ≥ ζ by moving v_0 back toward the neighbour. The executor
+     then computed û from the real v̂, and Stage B made up the difference (up to 16.9 m/s² in the tests).
+     Pinned terms move into the right-hand side, so the sparsity pattern of the native kernel is
+     unchanged, and pinned values are restored after every projection.
+  2. *Shares.* P_t keeps the reciprocal share of Eq. (27) for every heard neighbour. Before, it kept only
+     the shares that Stage B certified active at the reference state, so a pair certified inactive there
+     had no row in P_t and could become active along the chunk. The certificates of Lemma 14 still prune
+     Stage B.
+  3. *Heard set.* Stage A hears the neighbours that Stage B hears: present, within R_link, and younger
+     than the neighbour timeout.
+  4. *Attenuation.* The uncertainty attenuation α(σ̄) is applied to the endpoint before the last
+     projection, so the published chunk is the projected one. Before, it scaled the projected chunk
+     afterwards (a knot-0 jump of 0.19 m/s at α = 0.95).
+
+  In a harness with ramp nominals at N_a = 8, W2 and v_h = 8 m/s, the first-release construction gave
+  SR 0, an active-tick median of 15.5 m/s² and d_min 0.82 m. With the four changes it gave SR 1.0, no
+  Stage-B intervention, no fallback and d_min 1.70 m, and the Stage-A QP time fell from 4.6 to 3.0 ms.
+  Frames, boxes and margins agree between the stages: yaw is frozen in T1, so the chunk map is the same at
+  decision and switch time; g is mapped with the chunk map; boxes are per world axis; both stages call the
+  same `reciprocal_shares` with the same D and estimation bounds. The velocity at a chunk switch still
+  differs by the interpolation between the 100 Hz tick grid and the 30 Hz decision grid (about 0.02 m/s
+  with the tiny test networks), which the 50 ms blend absorbs. `--stage-a-pin none --stage-a-shares
+  active` and the V1_LEGACY row reproduce the first release.
+* **R0.** `ReservationGate` wraps the trained policy. A vehicle within its request radius queues for the
+  5 m conflict sphere and holds at R + 1.5 m, offset to its right, until it is admitted (first come, first
+  served). It releases the sphere when it leaves it or arrives. The request radius includes the stopping
+  distance, so at most one vehicle is inside at any time (asserted).
+* **V1_FP16.** The master's unquantized plan, rounded to FP16, reaches the clones out of band at the
+  arrival time of the matching 36-byte downlink, which still carries the mode token, milestone and validity.
+  The out-of-band bytes (128 per clone and cycle at d_π = 64) are reported and are not counted against the
+  bus limit of H4.
 * **Expert.** The privileged centralized expert is a roundabout planner with a shared handedness. It
   stands in for the SCP planner [82], and its two modes are exact mirror images (Lemma 3).
 * **Simulator.** Wind enters as a drag-type tracking error with slow integral compensation. It is
@@ -496,11 +576,11 @@ The following choices fill places where the paper leaves details open.
 * **Stage A.** With the native kernel, guidance of one team decision (8 clones, K = 2) takes about 4 ms on a
   2-core CPU, 0.5 ms per clone, against about 480 ms in eager PyTorch. Without a C compiler the PyTorch path
   is used and the 30 Hz clone budget does not hold.
-* **Trained T1 policy.** The full `ncp-l4` run and the CUDA paths (bfloat16 autocast, TF32) have not been
-  executed yet; they need a GPU. On a 2-core CPU, tiny networks trained for a few minutes cross at
-  N_a = 2 in every evaluation episode and stall at N_a = 8: the clones select the avoidance primitive
-  0.5 to 1 s late, Stage B becomes infeasible near the centre and the team stays in the braking fallback
-  (no collision). Whether the full networks pass S1 to S3 is what the evaluation suite will show.
+* **Trained T1 policy.** The full `ncp-l4` run finished on an NCP L4 in 3 h 15 min (commit 34b3f97;
+  18,669,514 clone and 4,369,876 master parameters). Its first evaluation (20 episodes, N_a = 8, W1, with
+  the first-release Stage A) gave SR 100% for V1 and V0 and 45% for IND (50% stalls, one episode with
+  d_min 0.69 m), and the S1 reversal that led to the Stage A / Stage B audit above. The suite of this
+  commit evaluates the same bundle again, without retraining; its numbers on the L4 are pending.
 * **Task T2 training.** The stage scripts are written for T1 data. The T2 environment, labels, recording
   and the d_a = 7 clone are in place, but the stage adapters for T2 are not.
 

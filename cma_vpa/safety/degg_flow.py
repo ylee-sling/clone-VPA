@@ -38,6 +38,17 @@ is a linear inequality in ``a``:
 * normalization box ``|a_{k,c}| <= 1`` so that Algorithm 2's final
   "denormalize and clip" does not leave ``P_t``.
 
+Committed prefix (Proposition 6). The executor forms ``u^ = (v_nom_{n+1} - v^) / T_c``
+from the measured velocity, so the chunk must agree with the vehicle where the
+executor starts using it: any change that the projection makes to a knot that is
+never tracked (knot 0, or a knot skipped for latency) reaches the vehicle as a
+velocity step divided by ``T_c``. With ``n_pin`` the first knots are therefore
+fixed to the trajectory that the vehicle executes until the chunk takes over -
+knot 0 to ``v^`` and knots ``1 .. n_pin - 1`` to the reference (the previous
+chunk, which the executor tracks during the latency) - and only the later knots
+are free (:func:`pin_coordinates`, :func:`committed_knots`). The pinned terms
+move into ``h``, so the sparse pattern and both backends are unchanged.
+
 Shares that are certified inactive (Lemmas 14, 15) or not heard are masked;
 ill-posed shares (infinite margin) and shares that no input in the box can
 satisfy (Corollary 4) are also masked here, because they would make ``P_t``
@@ -89,6 +100,8 @@ from .qp_solvers import HildrethResult, hildreth
 __all__ = [
     "ChunkMap",
     "Polyhedron",
+    "pin_coordinates",
+    "committed_knots",
     "StageAPolytope",
     "GuidedSolveResult",
     "SparseRows",
@@ -160,7 +173,9 @@ class Polyhedron:
     ``W_inv`` the inverse projection weight (``None`` = identity). ``sparse``
     holds the same rows in shared-pattern CSR form for the native backend; at
     least one of ``G`` and ``sparse`` is set, and each is derived from the
-    other on demand (:meth:`dense`, :meth:`rows`).
+    other on demand (:meth:`dense`, :meth:`rows`). ``fixed (B, n)`` marks
+    coordinates pinned at ``fixed_value (B, n)`` (:func:`pin_coordinates`): no
+    row involves them, and the projection returns them at their values.
     """
 
     G: Optional[Tensor]
@@ -169,6 +184,8 @@ class Polyhedron:
     groups: Optional[Tuple[Tuple[int, ...], ...]] = None
     W_inv: Optional[Tensor] = None
     sparse: Optional[SparseRows] = None
+    fixed: Optional[Tensor] = None
+    fixed_value: Optional[Tensor] = None
 
     def dense(self) -> Tensor:
         """Dense ``G (B, m, n)`` (materialized from the sparse rows if necessary)."""
@@ -198,10 +215,90 @@ class Polyhedron:
         return r
 
     def contains(self, x: Tensor, tol: float = 1e-9) -> Tensor:
-        """``G x <= h + tol (1 + |h|)`` on unmasked rows."""
+        """``G x <= h + tol (1 + |h|)`` on unmasked rows, and pinned coordinates at their values."""
         h_abs = torch.where(self.row_mask, self.h.abs(), torch.zeros_like(self.h)) \
             if self.row_mask is not None else self.h.abs()
-        return (self.residual(x) <= tol * (1.0 + h_abs)).all(-1)
+        ok = (self.residual(x) <= tol * (1.0 + h_abs)).all(-1)
+        if self.fixed is not None:
+            off = torch.where(self.fixed, (x - self.fixed_value).abs(), torch.zeros_like(x))
+            ok = ok & (off <= tol * (1.0 + self.fixed_value.abs())).all(-1)
+        return ok
+
+    def apply_fixed(self, x: Tensor) -> Tensor:
+        """``x`` with the pinned coordinates set to their values (identity without pins)."""
+        return x if self.fixed is None else torch.where(self.fixed, self.fixed_value.to(x), x)
+
+    def take(self, index: Tensor) -> "Polyhedron":
+        """The polyhedra of the batch elements ``index`` (same row layout)."""
+        import dataclasses
+
+        idx = torch.as_tensor(index, dtype=torch.long, device=self.h.device).reshape(-1)
+        sub = lambda t: None if t is None else t[idx]          # noqa: E731
+        W_inv = self.W_inv
+        if W_inv is not None and W_inv.dim() == self.h.dim():
+            W_inv = W_inv[idx] if W_inv.shape[0] == self.h.shape[0] else W_inv
+        kw = dict(G=sub(self.G), h=self.h[idx], row_mask=sub(self.row_mask), W_inv=W_inv,
+                  sparse=None if self.sparse is None else self.sparse.take(idx.cpu()),
+                  fixed=sub(self.fixed), fixed_value=sub(self.fixed_value))
+        if isinstance(self, StageAPolytope):
+            cm = self.chunk_map
+            kw.update(shares=None, chunk_map=None if cm is None else ChunkMap(cm.rotation[idx], cm.scale[idx],
+                                                                              cm.offset[idx]))
+        return dataclasses.replace(self, **kw)
+
+
+def pin_coordinates(poly: "Polyhedron", fixed: Tensor, value: Tensor) -> "Polyhedron":
+    """Fix the coordinates ``fixed (B, n)`` of ``{x : G x <= h}`` at ``value (B, n)``.
+
+    Their terms move into ``h`` and their coefficients become zero (the sparse
+    pattern is kept, so the native kernel and the vectorized Hildreth groups
+    apply unchanged). A row without a free coordinate constrains only the
+    pinned values; the projection cannot change whether it holds, so it is
+    masked, like the shares of the Corollary 4 pre-screen. The W-projection
+    onto the pinned polyhedron is then the projection of the free coordinates
+    with the pinned ones set to their values (the weight is diagonal), which is
+    what :meth:`Polyhedron.apply_fixed` completes. Returns a new polyhedron of
+    the same class.
+    """
+    import dataclasses
+
+    sp = poly.rows()
+    B, n = value.shape
+    fixed = fixed.expand(B, n)
+    xf = torch.where(fixed, value, torch.zeros_like(value)).to(sp.values.dtype)
+    row, col = sp._index()
+    fe = fixed[:, col]                                                          # (B, nnz)
+    contrib = torch.zeros(B, sp.m, dtype=sp.values.dtype, device=sp.values.device)
+    contrib.index_add_(1, row, sp.values * xf[:, col])
+    free = (~fe) & (sp.values != 0)
+    has_free = torch.zeros(B, sp.m, dtype=torch.int32, device=sp.values.device).index_add_(
+        1, row, free.to(torch.int32)) > 0
+    values = torch.where(fe, torch.zeros_like(sp.values), sp.values)
+    mask = has_free if poly.row_mask is None else poly.row_mask & has_free
+    G = None if poly.G is None else poly.G * (~fixed).unsqueeze(-2).to(poly.G.dtype)
+    if poly.fixed is not None:                                                  # pins accumulate
+        value = torch.where(poly.fixed, poly.fixed_value.to(value), value)
+        fixed = fixed | poly.fixed
+    return dataclasses.replace(poly, G=G, h=poly.h - contrib.to(poly.h.dtype), row_mask=mask,
+                               sparse=SparseRows(sp.indptr, sp.indices, values, sp.n, sp.order),
+                               fixed=fixed, fixed_value=value.to(poly.h.dtype))
+
+
+def committed_knots(t_decision: Union[float, Tensor], latency: float, T_c: float,
+                    t_grid: float = 0.0) -> Tensor:
+    """Number of leading knots a chunk decided at ``t_decision`` must keep (Proposition 6).
+
+    The chunk becomes visible at ``t_decision + latency`` and is first used by
+    the executor tick ``s_sw`` that follows (ticks at ``t_grid + n T_c``). Until
+    then the vehicle executes the previous chunk; knots ``0 .. ceil((s_sw -
+    t_decision) / T_c)`` lie on that path (the last one is the knot after the
+    switch point, which the executor interpolates against), so they are pinned:
+    ``1 + ceil((s_sw - t_decision) / T_c)``. Zero latency gives 1 (knot 0 = ``v^``).
+    """
+    t = torch.as_tensor(t_decision, dtype=torch.float64)
+    eps = 1e-9
+    s_sw = t_grid + torch.ceil((t + latency - t_grid) / T_c - eps) * T_c
+    return 1 + torch.ceil((s_sw - t) / T_c - eps).clamp(min=0).long()
 
 
 @dataclass
@@ -311,7 +408,8 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
                            v_inf: Optional[float] = None, u_inf: Optional[float] = None,
                            include_chunk_box: bool = True, W_trans: Optional[Tensor] = None,
                            e_p: Optional[float] = None, e_v: Optional[float] = None,
-                           dense: bool = True) -> StageAPolytope:
+                           dense: bool = True, n_pin: Optional[Union[int, Tensor]] = None,
+                           shares: str = "active") -> StageAPolytope:
     """Construct ``P_t = {a : G a <= h}`` for one decision of every agent in the batch.
 
     Parameters
@@ -346,6 +444,25 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
         (:attr:`Polyhedron.sparse`, used by the native backend) are always
         built; with ``dense=False`` the dense matrix is skipped and only
         materialized if something asks for it (:meth:`Polyhedron.dense`).
+    n_pin:
+        Number of leading knots pinned to the executed trajectory (``int`` or
+        ``(B,)``, see the module docstring and :func:`committed_knots`): knot 0
+        to ``v_hat`` and knots ``1 .. n_pin - 1`` to ``V_ref``. With pins, the
+        reference itself starts at ``v_hat`` (knot 0 of ``V_ref`` is replaced),
+        so that the shares of the first free knots are linearized along the path
+        the vehicle actually follows. ``None`` or 0 leaves every knot free.
+    shares:
+        ``"active"``: the shares Stage B would enforce at the reference state of
+        each knot (pairs certified inactive by Lemma 14 (I1), (I2) or the
+        far-field test are dropped). ``"heard"``: every heard pair, with
+        ``g = 2 dp`` and ``zeta = (beta + eps) / 2`` also for certified pairs.
+        The certificates hold for one tick from the reference state only; a
+        chunk that leaves the reference (for instance turns back toward a
+        neighbour that the previous chunk was separating from) makes such a pair
+        active where Stage A did not constrain it, and the projection, which
+        splits every correction over the two knots of a row, then moves the
+        unconstrained knot toward the neighbour. A certified pair's share is
+        slack at the reference, so keeping it costs nothing there.
     """
     dt_, dev = p_hat.dtype, p_hat.device
     B, H = V_ref.shape[0], V_ref.shape[-2]
@@ -356,6 +473,14 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
     if heard is None:
         heard = torch.ones(B, N, dtype=torch.bool, device=dev)
     D_t = torch.as_tensor(D, dtype=dt_, device=dev).expand(B, N)
+    pins = None
+    if n_pin is not None:
+        pins = torch.as_tensor(n_pin, device=dev).long().expand(B).clamp(0, H)
+        if bool((pins > 0).any()):
+            V_ref = V_ref.clone()
+            V_ref[:, 0] = torch.where((pins > 0).unsqueeze(-1), v_hat.to(V_ref), V_ref[:, 0])
+        else:
+            pins = None
 
     # -- reciprocal shares along the reference (knots 0 .. H-2) ----------------
     P_ref = integrate_positions(p_hat, V_ref, Dt)                               # (B, H, 3)
@@ -363,14 +488,21 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
     Pj = nbr_pos.unsqueeze(1) + tk.view(1, -1, 1, 1) * nbr_vel.unsqueeze(1)     # (B, H-1, N, 3)
     dp = P_ref[:, :-1].unsqueeze(2) - Pj
     dv = V_ref[:, :-1].unsqueeze(2) - nbr_vel.unsqueeze(1)
+    heard_k = heard.unsqueeze(1).expand(B, H - 1, N)
     S = reciprocal_shares(dp, dv, D_t.unsqueeze(1).expand(B, H - 1, N), cfg,
-                          heard=heard.unsqueeze(1).expand(B, H - 1, N), e_p=e_p, e_v=e_v)
+                          heard=heard_k, e_p=e_p, e_v=e_v)
+    if shares == "active":
+        on, g_raw, zeta_raw = S.active, S.g, S.zeta
+    elif shares == "heard":
+        on, g_raw, zeta_raw = heard_k, 2.0 * dp, 0.5 * (S.beta + S.eps)
+    else:
+        raise ValueError(f"shares must be 'active' or 'heard', not {shares!r}")
     # Corollary 4 pre-screen: a share that no input in the box satisfies would
     # empty P_t; it is left to Stage B (which brakes if the state materializes).
-    share_on = (S.active & torch.isfinite(S.zeta)
-                & (S.zeta <= u_inf * S.g.abs().sum(-1)))
-    g = torch.where(share_on.unsqueeze(-1), S.g, torch.zeros_like(S.g))
-    zeta = torch.where(share_on, S.zeta, torch.zeros_like(S.zeta))
+    share_on = (on & torch.isfinite(zeta_raw)
+                & (zeta_raw <= u_inf * g_raw.abs().sum(-1)))
+    g = torch.where(share_on.unsqueeze(-1), g_raw, torch.zeros_like(g_raw))
+    zeta = torch.where(share_on, zeta_raw, torch.zeros_like(zeta_raw))
 
     sign = torch.tensor(_SLOT_SIGN, dtype=dt_, device=dev)
     axis = torch.eye(3, dtype=dt_, device=dev)[list(_SLOT_AXIS)]                # (6, 3)
@@ -421,8 +553,14 @@ def build_stage_a_polytope(p_hat: Tensor, v_hat: Tensor, V_ref: Tensor, nbr_pos:
     W_inv = None
     if W_trans is not None:
         W_inv = (1.0 / torch.as_tensor(W_trans, dtype=dt_, device=dev)).expand(B, H, 3).reshape(B, 3 * H)
-    return StageAPolytope(G=G, h=h, row_mask=row_mask, groups=_stage_a_groups(H, N, include_chunk_box),
+    poly = StageAPolytope(G=G, h=h, row_mask=row_mask, groups=_stage_a_groups(H, N, include_chunk_box),
                           W_inv=W_inv, sparse=sparse, layout=layout, shares=S, chunk_map=chunk_map, H=H, N=N)
+    if pins is not None:
+        knot_pinned = torch.arange(H, device=dev).unsqueeze(0) < pins.unsqueeze(1)          # (B, H)
+        fixed = knot_pinned.unsqueeze(-1).expand(B, H, 3).reshape(B, 3 * H)
+        value = chunk_map.to_normalized(V_ref).reshape(B, 3 * H).to(dt_)
+        poly = pin_coordinates(poly, fixed, value)
+    return poly
 
 
 # ---------------------------------------------------------------------------
@@ -564,7 +702,7 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
                  nu: Optional[Sequence[float]] = None, *, n_channels: int = 3, n_sweeps: int = 5,
                  final_sweeps: int = 10, lam0: Optional[Tensor] = None, polish_final: bool = True,
                  clip: bool = True, compile: bool = False, feas_tol: Optional[float] = None,
-                 backend: Optional[str] = None) -> GuidedSolveResult:
+                 backend: Optional[str] = None, final_scale: Optional[Tensor] = None) -> GuidedSolveResult:
     """Real-time guided flow-matching solver (Algorithm 2, ``GUIDEDSOLVE``).
 
     Parameters
@@ -601,6 +739,14 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
         ``"torch"``, see :func:`resolve_backend`. Both run the same algorithm;
         the native kernel is the C implementation of
         :mod:`cma_vpa.safety.native_qp`.
+    final_scale:
+        Optional factor ``(B,)`` on the constrained channels of the last
+        endpoint estimate, applied before the last projection: the velocity
+        attenuation ``alpha(sigma_bar)`` of Algorithm 1 (line 19). Applied after
+        GUIDEDSOLVE, as written there, it would move the output off ``P_t``
+        (Lemma 17(c)) and off the pinned knots; applied here, the output is
+        ``Pi(alpha A_hat)``, which lies in ``P_t``. With ``nu_{K-1} = 0`` the result
+        equals the unguided chunk scaled afterwards.
     """
     if K < 1:
         raise ValueError("K must be >= 1")
@@ -622,9 +768,11 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
         tau = k / K
         V = velocity_fn(A, tau)                                   # one network evaluation
         A1 = A + (1.0 - tau) * V                                  # Lemma 16
+        last = k == K - 1
+        if last and final_scale is not None:                      # attenuation before the last projection
+            A1 = torch.cat([A1[..., :c] * torch.as_tensor(final_scale).to(A1).view(B, 1, 1), A1[..., c:]], -1)
         endpoints.append(A1)
         y = A1[..., :c].reshape(B, H * c)
-        last = k == K - 1
         t_qp = time.perf_counter()
         if which == "native":
             hr, info = _native_projection(y, polytope, lam, exact=polish_final and last,
@@ -642,7 +790,7 @@ def guided_solve(velocity_fn: VelocityField, xi: Tensor, polytope: Polyhedron, K
         qp_s += time.perf_counter() - t_qp
         lam = hr.lam
         sweeps.append(hr.sweeps)
-        P = hr.x
+        P = polytope.apply_fixed(hr.x)                             # pinned knots (no row involves them)
         nu_k = nu[k]
         step_ok = hr.feasible if last else torch.ones_like(guided)
         if last:

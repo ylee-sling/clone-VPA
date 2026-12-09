@@ -46,7 +46,7 @@ from torch import Tensor
 
 from ..comm.packet import (DN_NEW_EPOCH, DownlinkPacket, PacketError, SequenceFilter, decode_safety_broadcast,
                            encode_safety_broadcast)
-from ..safety.degg_flow import ChunkMap, build_stage_a_polytope, shift_reference
+from ..safety.degg_flow import ChunkMap, build_stage_a_polytope, committed_knots, shift_reference
 from ..safety.executor import (Chunk, Executor, ExecutorConfig, NeighborTable, SafetyBroadcast,
                                neighbor_tables_from_broadcasts)
 from ..safety.params import DEFAULT_PARAMS, SafetyParams
@@ -57,7 +57,7 @@ from .render import render_rgbd
 __all__ = [
     "CrossingConfig", "AntipodalCrossing", "ExpertChunkPolicy", "LearnedChunkPolicy", "ModeMaster",
     "LearnedMaster", "CrossingRunner", "EpisodeResult", "proprio_state", "normalize_setpoint", "V_SCALE",
-    "YAW_RATE_SCALE", "PROPRIO_STD_FLOOR", "proprio_scale",
+    "YAW_RATE_SCALE", "PROPRIO_STD_FLOOR", "proprio_scale", "ReservationGate",
 ]
 
 V_SCALE = 8.0           # chunk normalization of velocities [m/s] (= v_bar)
@@ -237,6 +237,7 @@ class LearnedMaster:
         self.resample_every = resample_every
         self.n_cycles = 0
         self.u_g: Optional[Tensor] = None
+        self.last_plan: Optional[Tensor] = None   # unquantized plans of the last cycle, by agent id
         self.n_present: List[int] = []           # agents heard per cycle
         if hasattr(planner, "reset_mission"):
             planner.reset_mission()              # a planner reused across missions starts with a clean sequence state
@@ -257,6 +258,11 @@ class LearnedMaster:
             out = self.planner(x_hat, sigma, present, self.c_tilde[:1], self.z_goal[None], u_g=self.u_g)
         out.codes = self.rvq.encode(out.plan)
         self.n_cycles += 1
+        # unquantized plans by agent id (ablation A8 / H4 sends these instead of the RVQ code)
+        ids = torch.as_tensor(list(agent_ids), dtype=torch.long)
+        plan = torch.zeros(int(ids.max()) + 1 if ids.numel() else 0, out.plan.shape[-1], dtype=out.plan.dtype)
+        plan[ids] = out.plan[0, :ids.numel()].detach().cpu()
+        self.last_plan = plan
         return self.planner.downlinks(out, agent_ids, now, torch.as_tensor(milestones), self.validity_s,
                                       status=DN_NEW_EPOCH if resample else 0)
 
@@ -335,19 +341,37 @@ class LearnedChunkPolicy:
     ``nu`` overrides the guidance schedule (``[0] * K`` is baseline V0 computed
     through GUIDEDSOLVE; ``stage_a=False`` gives the same chunks without building ``P_t``).
     Per-decision wall times are appended to :attr:`timing` [ms].
+
+    Stage A is built so that the executor accepts its chunk unchanged
+    (Proposition 6): ``pin="latency"`` fixes the committed prefix of the chunk
+    (knot 0 at ``v^`` and the knots the executor skips while the chunk is in
+    flight, :func:`~cma_vpa.safety.degg_flow.committed_knots` with
+    :attr:`latency`, which :class:`CrossingRunner` sets); ``shares="heard"``
+    keeps the share of every heard neighbour, not only the pairs that Stage B
+    would find active at the reference state; neighbours count as heard exactly
+    as in Stage B (within ``R_link`` and fresh). ``pin="none"`` with
+    ``shares="active"`` reproduces the construction of the first release.
     """
 
     MODE_SOURCES = ("master", "independent", "fixed")
+    PINS = ("latency", "knot0", "none")
 
     def __init__(self, env: AntipodalCrossing, clone, stage_a: bool = False,
                  generator: Optional[torch.Generator] = None, executor: Optional[Executor] = None,
                  backend: Optional[str] = None, nu: Optional[Sequence[float]] = None,
-                 mode_source: str = "master"):
+                 mode_source: str = "master", pin: str = "latency", shares: str = "heard",
+                 latency: float = 0.0):
         if mode_source not in self.MODE_SOURCES:
             raise ValueError(f"mode_source must be one of {self.MODE_SOURCES}")
+        if pin not in self.PINS:
+            raise ValueError(f"pin must be one of {self.PINS}")
         self.env, self.clone, self.stage_a, self.g = env, clone, stage_a, generator
         self.executor = executor
         self.backend, self.nu, self.mode_source = backend, nu, mode_source
+        self.pin, self.shares, self.latency = pin, shares, latency
+        #: optional ``observer(frames, s_t, rel_goal, now, polytope, guidance_kw)`` called after every
+        #: decision with its inputs (latency benchmarks replay them on a batch-one clone)
+        self.observer = None
         self.prev_V: Optional[Tensor] = None
         self.prev_stamp = 0.0
         self.lam: Optional[Tensor] = None
@@ -369,12 +393,29 @@ class LearnedChunkPolicy:
         self.clone.u_M = modes.to(self.clone.u_M)
         return modes
 
-    def on_downlink(self, msgs: Sequence[bytes], now: float) -> None:
+    def on_downlink(self, msgs: Sequence[bytes], now: float, plan_override: Optional[Tensor] = None) -> None:
         if self.mode_source == "master":
-            self.clone.on_downlink(msgs, now)
+            self.clone.on_downlink(msgs, now, plan_override=plan_override)
 
     def uplinks(self, now: float, flags: Tensor) -> List[bytes]:
         return self.clone.uplinks(now, flags)
+
+    def n_pin(self, now: float) -> Optional[int]:
+        """Knots of the next chunk that are already committed (``None`` without pins)."""
+        if self.pin == "none":
+            return None
+        if self.pin == "knot0":
+            return 1
+        latency = 0.0 if self.n_decisions == 0 else self.latency      # the first plan is used at once
+        return int(committed_knots(now, latency, self.env.safety.T_c))
+
+    def rebuild_one(self, i: int):
+        """``P_t`` of agent ``i`` alone, from the inputs of the last decision (batch-one latency measurements)."""
+        p, v, V_ref, p_j, vel, cm, D, heard, n_pin = self._build_inputs
+        s = slice(i, i + 1)
+        return build_stage_a_polytope(p[s], v[s], V_ref[s], p_j[s], vel[s],
+                                      ChunkMap(cm.rotation[s], cm.scale[s], cm.offset[s]), D=D[s], heard=heard[s],
+                                      cfg=self.env.safety, dense=False, n_pin=n_pin, shares=self.shares)
 
     def decide(self, now: float, nbrs: Optional[NeighborTable] = None) -> Dict[str, Tensor]:
         env, clone = self.env, self.clone
@@ -399,8 +440,15 @@ class LearnedChunkPolicy:
             p_j = nbrs.pos + nbrs.vel * age.unsqueeze(-1)
             D = self.executor.radius.unsqueeze(-1) + nbrs.radius if self.executor is not None else \
                 torch.full(nbrs.present.shape, env.safety.D_nominal, dtype=torch.float64)
+            # the neighbours Stage B listens to: within R_link and fresh
+            timeout = self.executor.config.nbr_timeout if self.executor is not None else math.inf
+            dist = torch.linalg.vector_norm(env.sim.p.unsqueeze(1) - p_j, dim=-1)
+            heard = nbrs.present & (dist <= env.safety.R_link) & (age <= timeout)
+            n_pin = self.n_pin(now)
             poly = build_stage_a_polytope(env.sim.p, env.sim.v, V_ref, p_j, nbrs.vel, cm, D=D,
-                                          heard=nbrs.present, cfg=env.safety, dense=False)
+                                          heard=heard, cfg=env.safety, dense=False, n_pin=n_pin, shares=self.shares)
+            self._build_inputs = (env.sim.p.clone(), env.sim.v.clone(), V_ref, p_j, nbrs.vel.clone(), cm, D, heard,
+                                  n_pin)
             build_ms = (time.perf_counter() - tb) * 1e3
         kw = {}
         if poly is not None:
@@ -436,6 +484,8 @@ class LearnedChunkPolicy:
         tm["qp_ms"].append(qp_ms)
         tm["network_ms"].append((t3 - t2) * 1e3 - qp_ms)
         tm["decide_ms"].append((t4 - t0) * 1e3)
+        if self.observer is not None:                 # after the timing: an observer's work is not the decision's
+            self.observer(frames, s_t, env.rel_goal_heading().float(), now, poly, kw)
         return {"A": A, "H_val": out.H_val.cpu(), "sigma_bar": out.sigma_bar.to(device="cpu", dtype=torch.float64),
                 "prim": out.primitive.cpu()}
 
@@ -489,6 +539,8 @@ class CrossingRunner:
         self.executor = Executor(N, max(N - 1, 1), ec)
         if hasattr(policy, "executor"):
             policy.executor = self.executor
+        if hasattr(policy, "latency"):
+            policy.latency = latency                 # Stage A pins the knots that are in flight
         self.ids = list(range(N))
         # last-heard store of safety broadcasts (per sender)
         dt = torch.float64
@@ -609,3 +661,124 @@ class CrossingRunner:
                              n_master_cycles=n_master, n_decisions=getattr(self.policy, "n_decisions", 0),
                              executor_latency=ex.latency_stats(), wall_time=time.perf_counter() - wall0,
                              trajectory=torch.stack(traj) if traj else None, records=records)
+
+
+# ---------------------------------------------------------------------------
+# baseline R0: serialized reservation of the conflict sphere
+# ---------------------------------------------------------------------------
+class ReservationGate:
+    """Baseline R0 of Section 7.3: one vehicle at a time in the conflict sphere, first come, first served.
+
+    Wraps a chunk policy (for R0 the trained clones with their master, Stage A
+    and the executor's Stage B) and changes only the chunks of vehicles that
+    wait for the reservation. A vehicle requests it once it is within its
+    stopping distance ``v_max^2 / (2 a_ramp)`` plus ``request_margin`` of its
+    holding point, so that it can stop there; until it is admitted its chunk is
+    replaced by a smooth approach to that point, which lies ``hold_gap`` outside
+    the sphere on its inbound ray, offset ``hold_offset`` to its right (in an
+    antipodal swap every point of a vehicle's inbound ray is on the outbound path
+    of the vehicle that starts opposite, so a holding point on the ray would block
+    it). The holder releases the reservation when it leaves the sphere on the far
+    side or reaches its goal; requests are served in arrival order.
+    """
+
+    def __init__(self, policy, env: AntipodalCrossing, *, hold_gap: float = 1.5, hold_offset: float = 2.5,
+                 request_margin: float = 2.0, a_ramp: float = 3.0, k_p: float = 1.0,
+                 v_max: Optional[float] = None):
+        self.__dict__["policy"] = policy
+        self.env = env
+        c = env.cfg
+        self.v_max = c.v_h if v_max is None else v_max
+        self.R = c.conflict_radius
+        self.R_hold = self.R + hold_gap
+        self.request_radius = self.R_hold + self.v_max ** 2 / (2.0 * a_ramp) + request_margin
+        e = env.start[:, :2] / torch.linalg.vector_norm(env.start[:, :2], dim=-1, keepdim=True)  # centre -> start
+        right = torch.stack([-e[:, 1], e[:, 0]], -1)          # right-hand side of the inbound heading -e
+        self.hold = torch.cat([self.R_hold * e + hold_offset * right, env.start[:, 2:3]], -1)
+        N = c.n_agents
+        self.state = ["free"] * N                             # free -> queued -> admitted -> done
+        self.entered = [False] * N
+        self.queue: List[int] = []
+        self.holder: Optional[int] = None
+        self.a_ramp, self.k_p = a_ramp, k_p
+        self.max_inside = 0
+        self.admissions: List[tuple] = []                     # (time, agent)
+        self.hold_decisions = 0
+
+    # -- the wrapped policy's interface ----------------------------------------
+    def __getattr__(self, name):
+        return getattr(self.__dict__["policy"], name)
+
+    @property
+    def executor(self):
+        return self.policy.executor
+
+    @executor.setter
+    def executor(self, ex) -> None:
+        self.policy.executor = ex
+
+    @property
+    def latency(self) -> float:
+        return self.policy.latency
+
+    @latency.setter
+    def latency(self, value: float) -> None:
+        self.policy.latency = value
+
+    def on_downlink(self, msgs: Sequence[bytes], now: float, **kw) -> None:
+        self.policy.on_downlink(msgs, now, **kw)
+
+    def uplinks(self, now: float, flags: Tensor) -> List[bytes]:
+        return self.policy.uplinks(now, flags)
+
+    # -- reservation ---------------------------------------------------------------
+    def update(self, now: float) -> None:
+        env = self.env
+        r = torch.linalg.vector_norm(env.sim.p[:, :2], dim=-1)
+        arrived = ~torch.isnan(env.arrival)
+        for i in range(len(self.state)):
+            if self.state[i] == "free" and float(r[i]) <= self.request_radius and not bool(arrived[i]):
+                self.state[i] = "queued"
+                self.queue.append(i)
+            elif self.state[i] == "admitted":
+                if float(r[i]) < self.R:
+                    self.entered[i] = True
+                if (self.entered[i] and float(r[i]) > self.R) or bool(arrived[i]):
+                    self.state[i] = "done"
+                    self.holder = None
+        if self.holder is None and self.queue:
+            i = self.queue.pop(0)
+            self.state[i], self.holder = "admitted", i
+            self.admissions.append((now, i))
+        self.max_inside = max(self.max_inside, int((r < self.R).sum()))
+
+    def hold_chunk(self, idx: Tensor, H: int) -> Tensor:
+        """World-frame chunks ``(n, H, 3)``: from ``v^`` toward the holding point, acceleration-limited."""
+        env = self.env
+        Tc = env.safety.T_c
+        d = self.hold[idx] - env.sim.p[idx]
+        dist = torch.linalg.vector_norm(d, dim=-1, keepdim=True)
+        v_des = d / dist.clamp(min=1e-9) * torch.clamp(self.k_p * dist, max=self.v_max)
+        v0 = env.sim.v[idx]
+        dv = (v_des - v0).unsqueeze(1)
+        n = torch.linalg.vector_norm(dv, dim=-1, keepdim=True).clamp(min=1e-12)
+        k = torch.arange(H, dtype=v0.dtype).view(1, H, 1)
+        return v0.unsqueeze(1) + dv / n * torch.minimum(self.a_ramp * k * Tc, n)
+
+    def decide(self, now: float, nbrs: Optional[NeighborTable] = None) -> Dict[str, Tensor]:
+        out = self.policy.decide(now, nbrs)
+        self.update(now)
+        held = torch.tensor([s == "queued" for s in self.state])
+        if bool(held.any()):
+            idx = held.nonzero(as_tuple=True)[0]
+            A = out["A"].clone()
+            V = self.hold_chunk(idx, A.shape[1])
+            cm = self.env.chunk_map()
+            A[idx, :, :3] = ChunkMap(cm.rotation[idx], cm.scale[idx], cm.offset[idx]).to_normalized(V).to(A)
+            A[idx, :, 3:] = 0.0
+            out = {**out, "A": A.clamp(-1, 1)}
+            prev = getattr(self.policy, "prev_V", None)
+            if prev is not None:                       # Stage A's next reference is what was executed
+                prev[idx] = cm.to_world(out["A"][..., :3].to(prev))[idx]
+            self.hold_decisions += int(idx.numel())
+        return out
