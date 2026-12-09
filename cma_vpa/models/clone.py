@@ -102,11 +102,17 @@ class CloneConfig:
     #: leading action channels scaled by the velocity attenuation alpha(sigma_bar):
     #: 3 for quadrotor velocity setpoints (d_a = 4), 6 for arm twists (d_a = 7); the rest pass through
     attenuate_channels: int = 3
+    #: slot of ``sigma_bar`` in ``S_t`` (10 in the quadrotor layout of ``proprio_state``, 11 in the arm layout
+    #: of ``DualArmAssemblyEnv.proprio``); Stage 4 writes the uplink uncertainty there
+    sigma_slot: int = 10
+    #: length scale of the goal feature ``g_t`` [m]: 5 m for the 40 m crossing, 0.5 m for the tabletop
+    goal_length_scale: float = 5.0
 
     @staticmethod
     def arm(**kw) -> "CloneConfig":
         """Task-T2 configuration: two stacked RGB-D views (8 channels), twist + gripper chunks (``d_a = 7``)."""
-        return replace(CloneConfig(in_channels=8, action_dim=7, attenuate_channels=6), **kw)
+        return replace(CloneConfig(in_channels=8, action_dim=7, attenuate_channels=6, sigma_slot=11,
+                                   goal_length_scale=0.5), **kw)
 
     @property
     def cond_dim(self) -> int:
@@ -435,7 +441,7 @@ class ClonePolicy(nn.Module):
         try:
             z_t = self.encoder(frames)                                                   # 1
             self.tracker.step(z_t, self.milestones)
-            g_t = goal_feature(rel_goal_heading.to(z_t.dtype))
+            g_t = goal_feature(rel_goal_heading.to(z_t.dtype), self.cfg.goal_length_scale)
             s_tilde = self.standardize_s(s_t.to(z_t.dtype))
             logits = self.selector(z_t, g_t, s_tilde, self.c_tilde, self.mode_emb(self.u_M))   # 2
             u_t = PrimitiveSelector.select(logits)

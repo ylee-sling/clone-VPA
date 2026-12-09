@@ -68,13 +68,16 @@ from ..comm.packet import (ARM_UNITS, DownlinkPacket, PacketError, SequenceFilte
                            encode_sphere_broadcast)
 from ..safety.arm_barrier import (PANDA_SPHERES, ArmCommand, ArmExecutor, ArmExecutorConfig, ArmLimits,
                                   SphereSet, SphereTable)
+from ..safety.arm_stage_a import TwistChunkMap, build_arm_stage_a_polytope
+from ..safety.degg_flow import committed_knots, shift_reference
 from .dual_arm_sim import DualArmSim, matrix_to_quat, matrix_to_rotvec
 from .render import look_at, render_spheres
 
 __all__ = [
     "AGENT_UIDS", "INSTRUCTIONS", "OCCLUSION_LEVELS", "T2_PRIMITIVES", "PHASES", "AssemblyConfig",
     "BoxSpace", "DictSpace", "DualArmAssemblyEnv", "AssemblyExpert", "order_label", "role_labels",
-    "AssemblyModeMaster", "ExpertAssemblyPolicy", "LearnedAssemblyPolicy", "AssemblyRunner", "AssemblyResult",
+    "AssemblyModeMaster", "ExpertAssemblyPolicy", "LearnedAssemblyPolicy", "LearnedAssemblyMaster", "AssemblyRunner",
+    "AssemblyResult", "render_arm_views", "third_person_cameras", "T2_PROPRIO_STD_FLOOR",
     "twist_to_pd_ee_delta_pose", "pd_ee_delta_pose_to_twist", "make_maniskill_env",
 ]
 
@@ -87,6 +90,10 @@ INSTRUCTIONS = {
 OCCLUSION_LEVELS = {"none": 0, "moderate": 2, "severe": 5}
 #: Primitive dictionary of the arm task (N_u = 6), mapped from the expert phases.
 T2_PRIMITIVES = ("approach", "descend", "grasp", "transport", "insert", "retreat")
+#: Lower bounds of the T2 proprioception scales (slots of :meth:`DualArmAssemblyEnv.proprio`): 0.05 rad for the
+#: joints, 0.1 for the gripper opening, 2 cm for the TCP offset from the fixture, 0.1 for sigma_bar and the
+#: braking flag. Channels the expert barely moves would otherwise be amplified into tens of standard deviations.
+T2_PROPRIO_STD_FLOOR = (0.05,) * 7 + (0.1,) + (0.02,) * 3 + (0.1, 0.1)
 PHASES = ("above_part", "descend", "grasp", "lift", "staging", "wait", "above_fixture", "insert", "release",
           "retreat", "home")
 _PHASE_TO_PRIM = (0, 1, 2, 3, 3, 3, 3, 4, 4, 5, 5)
@@ -167,6 +174,67 @@ class AssemblyConfig:
     seed: int = 0
 
 
+def third_person_cameras(base_y: float, dtype=torch.float64, device=None) -> Tensor:
+    """Positions ``(2, 3)`` of the third-person cameras behind ``panda-0`` and ``panda-1``."""
+    return torch.tensor([[-0.35, -base_y - 0.45, 0.85], [-0.35, base_y + 0.45, 0.85]], dtype=dtype, device=device)
+
+
+_SCENE_CENTRE = (0.08, 0.0, 0.10)          # where the third-person cameras look
+_WRIST_OFFSET = (0.06, 0.0, -0.10)         # wrist camera in the TCP frame
+
+
+def render_arm_views(scene: Dict[str, Tensor], arm: Tensor, image_size: Tuple[int, int],
+                     cfg: "AssemblyConfig", occ_mask: Optional[Tensor] = None) -> Tensor:
+    """Views ``(B, 8, H, W)`` of arm ``arm (B,)``: its wrist camera (channels 0-3) and its third-person camera (4-7).
+
+    ``scene`` holds both arms of ``B`` scenes: TCP poses ``p (B, 2, 3)``, ``R (B, 2, 3, 3)``,
+    end-effector sphere centres ``sph (B, 2, S, 3)``, proximal link points ``prox (B, 2, P, 3)``,
+    parts ``parts (B, 2, 3)``, occluders ``occ (B, K, 3)`` with radii ``occ_r (B, K)`` (``occ_mask (B, K)``
+    marks the real ones when scenes with different occluder counts are padded). A pure function of
+    these states, shared by :meth:`DualArmAssemblyEnv.render_agents` and the training data
+    (:class:`~cma_vpa.training.t2_data.T2Data`), so that a stored state renders as the live one did.
+    """
+    p, R, sph, prox, parts = scene["p"], scene["R"], scene["sph"], scene["prox"], scene["parts"]
+    occ, occ_r = scene["occ"], scene["occ_r"]
+    B, S, P = p.shape[0], sph.shape[2], prox.shape[2]
+    dt, dev = p.dtype, p.device
+    K = occ.shape[1]
+    r_ee = cfg.spheres.radius_tensor(dt, dev)
+    grey_ee = torch.tensor([0.75, 0.75, 0.8], dtype=dt, device=dev)
+    grey_link = torch.tensor([0.9, 0.9, 0.9], dtype=dt, device=dev)
+    cents, rads, cols = [], [], []
+    for a in range(2):
+        cents += [sph[:, a], prox[:, a]]
+        rads += [r_ee.expand(B, S), torch.full((B, P), cfg.proximal_radius, dtype=dt, device=dev)]
+        cols += [grey_ee.expand(B, S, 3), grey_link.expand(B, P, 3)]
+    fix = torch.tensor([cfg.fixture_xy[0], cfg.fixture_xy[1], 0.005], dtype=dt, device=dev).expand(B, 1, 3)
+    cents += [parts, fix, occ]
+    rads += [torch.full((B, 2), cfg.part_size * 0.55, dtype=dt, device=dev), torch.full((B, 1), 0.035, dtype=dt, device=dev),
+             occ_r.to(dt)]
+    cols += [torch.tensor([[0.9, 0.1, 0.1], [0.1, 0.2, 0.9]], dtype=dt, device=dev).expand(B, 2, 3),
+             torch.tensor([0.1, 0.7, 0.2], dtype=dt, device=dev).expand(B, 1, 3),
+             torch.tensor([0.15, 0.15, 0.15], dtype=dt, device=dev).expand(B, K, 3)]
+    C, Rr, Kc = torch.cat(cents, 1), torch.cat(rads, 1), torch.cat(cols, 1)
+    J = C.shape[1]
+    ar = arm.to(dev).long()
+    b = torch.arange(B, device=dev)
+    Ra, pa = R[b, ar], p[b, ar]
+    wrist_pos = pa + torch.einsum("eij,j->ei", Ra, torch.tensor(_WRIST_OFFSET, dtype=dt, device=dev))
+    wrist_R = torch.stack([Ra[..., :, 1], -Ra[..., :, 0], Ra[..., :, 2]], -1)
+    j = torch.arange(J, device=dev).unsqueeze(0)
+    start = (ar * (S + P)).unsqueeze(1)
+    vis = torch.ones(B, J, dtype=torch.bool, device=dev)
+    if occ_mask is not None:
+        vis[:, J - K:] = occ_mask.to(dev)
+    own_mask = vis & ~((j >= start) & (j < start + S))          # the arm's own hand is hidden in its wrist view
+    w_img = render_spheres(wrist_pos, wrist_R, C, Rr, Kc, mask=own_mask, image_size=image_size, fov_deg=80.0)
+    tp = third_person_cameras(cfg.base_y, dt, dev)[ar]
+    centre = torch.tensor(_SCENE_CENTRE, dtype=dt, device=dev).expand(B, 3)
+    t_img = render_spheres(tp, look_at(tp, centre), C, Rr, Kc, mask=None if occ_mask is None else vis,
+                           image_size=image_size, fov_deg=60.0)
+    return torch.cat([w_img, t_img], 1)
+
+
 class DualArmAssemblyEnv:
     """Batched Task-T2 environment with a ManiSkill3-style API (see the module docstring)."""
 
@@ -219,6 +287,11 @@ class DualArmAssemblyEnv:
         v = torch.einsum("aji,eaj->eai", Rb, twist_world[..., :3].to(self.dtype))
         w = torch.einsum("aji,eaj->eai", Rb, twist_world[..., 3:].to(self.dtype))
         return torch.cat([torch.cat([v, w], -1) / self.twist_scale, grip.to(self.dtype).unsqueeze(-1)], -1)
+
+    def twist_chunk_map(self) -> TwistChunkMap:
+        """Map of normalized chunk channels to world twists for the ``E * 2`` arms (flattened env-major)."""
+        E = self.num_envs
+        return TwistChunkMap(self.base_R.to(self.dtype).repeat(E, 1, 1), self.twist_scale.expand(E * 2, 6).clone())
 
     def _stack_action(self, action: Union[Tensor, Dict[str, Tensor]]) -> Tensor:
         if isinstance(action, dict):
@@ -279,8 +352,14 @@ class DualArmAssemblyEnv:
         code = {"red_first": 0, "blue_first": 1, "any": -1}
         self._order = torch.tensor([code[i] for i in per_env], dtype=torch.long)
         self.sim.reset(self.home().expand(E, 2, 3).clone(), self.R_down.expand(E, 2, 3, 3).clone())
-        # occluders on the segments between the third-person cameras and the workspace
-        n_occ = OCCLUSION_LEVELS[opts.get("occlusion", c.occlusion)]
+        # occluders on the segments between the third-person cameras and the workspace; the level may differ
+        # per env (options["occlusions"]): every env draws the largest count and masks the ones beyond its level
+        levels = list(opts.get("occlusions", [opts.get("occlusion", c.occlusion)] * E))
+        if len(levels) != E or any(lv not in OCCLUSION_LEVELS for lv in levels):
+            raise ValueError("options['occlusions'] must name one known occlusion level per env")
+        self.occlusions = levels
+        counts = torch.tensor([OCCLUSION_LEVELS[lv] for lv in levels], dtype=torch.long)
+        n_occ = int(counts.max())
         cams = self._third_person_cameras()                              # (2, 3)
         centre = torch.tensor([0.08, 0.0, 0.10], dtype=self.dtype)
         occ = []
@@ -292,6 +371,7 @@ class DualArmAssemblyEnv:
         self.occluders = torch.stack(occ, 1) if occ else torch.zeros(E, 0, 3, dtype=self.dtype)
         self.occluder_radius = 0.05 + 0.03 * torch.rand(E, self.occluders.shape[1], generator=self.g,
                                                         dtype=self.dtype)
+        self.occluder_mask = torch.arange(n_occ).unsqueeze(0) < counts.unsqueeze(1)          # (E, K)
         self._update_metrics()
         return self.get_obs(), self._info()
 
@@ -434,48 +514,22 @@ class DualArmAssemblyEnv:
         return torch.cat([self.sim.q, self.sim.grip.unsqueeze(-1), rel, sb.unsqueeze(-1), br.unsqueeze(-1)], -1).float()
 
     def _third_person_cameras(self) -> Tensor:
-        by = self.cfg.base_y
-        return torch.tensor([[-0.35, -by - 0.45, 0.85], [-0.35, by + 0.45, 0.85]], dtype=self.dtype)
+        return third_person_cameras(self.cfg.base_y, self.dtype)
+
+    def scene(self) -> Dict[str, Tensor]:
+        """Everything the views depend on (:func:`render_arm_views`), for both arms of every env."""
+        return {"p": self.sim.p, "R": self.sim.R, "sph": self.sim.sphere_state().center,
+                "prox": self.sim.proximal_points(), "parts": self.part_pos, "occ": self.occluders,
+                "occ_r": self.occluder_radius}
 
     def render_agents(self, image_size: Optional[Tuple[int, int]] = None) -> Tensor:
         """RGB-D views ``(E, 2, 8, H, W)``: per arm the wrist camera (channels 0-3) and its third-person camera (4-7)."""
         hw = image_size or self.cfg.image_size
+        sc = self.scene()
         E = self.num_envs
-        st = self.sim.sphere_state()
-        pp = self.sim.proximal_points()
-        r_ee = self.cfg.spheres.radius_tensor(self.dtype)
-        cols, cents, rads = [], [], []
-        for a in range(2):
-            cents += [st.center[:, a], pp[:, a]]
-            rads += [r_ee.expand(E, -1), torch.full(pp.shape[:1] + pp.shape[2:3], self.cfg.proximal_radius, dtype=self.dtype)]
-            cols += [torch.tensor([0.75, 0.75, 0.8], dtype=self.dtype).expand(E, st.center.shape[2], 3),
-                     torch.tensor([0.9, 0.9, 0.9], dtype=self.dtype).expand(E, pp.shape[2], 3)]
-        part_col = torch.tensor([[0.9, 0.1, 0.1], [0.1, 0.2, 0.9]], dtype=self.dtype).expand(E, 2, 3)
-        fix = torch.cat([self.fixture.view(1, 1, 3).expand(E, 1, 3).clone()], 1)
-        fix[..., 2] = 0.005
-        cents += [self.part_pos, fix, self.occluders]
-        rads += [torch.full((E, 2), self.cfg.part_size * 0.55, dtype=self.dtype),
-                 torch.full((E, 1), 0.035, dtype=self.dtype), self.occluder_radius]
-        cols += [part_col, torch.tensor([0.1, 0.7, 0.2], dtype=self.dtype).expand(E, 1, 3),
-                 torch.tensor([0.15, 0.15, 0.15], dtype=self.dtype).expand(E, self.occluders.shape[1], 3)]
-        C, Rr, K = torch.cat(cents, 1), torch.cat(rads, 1), torch.cat(cols, 1)
-        J = C.shape[1]
-        out = []
-        cams3 = self._third_person_cameras()
-        centre = torch.tensor([0.08, 0.0, 0.10], dtype=self.dtype)
-        for a in range(2):
-            R = self.sim.R[:, a]
-            wrist_pos = self.sim.p[:, a] + torch.einsum("eij,j->ei", R, torch.tensor([0.06, 0.0, -0.10], dtype=self.dtype))
-            wrist_R = torch.stack([R[..., :, 1], -R[..., :, 0], R[..., :, 2]], -1)
-            # hide the arm's own end-effector spheres in its wrist view
-            own_mask = torch.ones(E, J, dtype=torch.bool)
-            start = a * (st.center.shape[2] + pp.shape[2])
-            own_mask[:, start:start + st.center.shape[2]] = False
-            w_img = render_spheres(wrist_pos, wrist_R, C, Rr, K, mask=own_mask, image_size=hw, fov_deg=80.0)
-            tp = cams3[a].expand(E, 3)
-            t_img = render_spheres(tp, look_at(tp, centre.expand(E, 3)), C, Rr, K, image_size=hw, fov_deg=60.0)
-            out.append(torch.cat([w_img, t_img], 1))
-        return torch.stack(out, 1)
+        mask = None if bool(self.occluder_mask.all()) else self.occluder_mask
+        return torch.stack([render_arm_views(sc, torch.full((E,), a, dtype=torch.long), hw, self.cfg, occ_mask=mask)
+                            for a in range(2)], 1)
 
     def goal_frames(self, image_size: Optional[Tuple[int, int]] = None) -> Tensor:
         """Milestone views ``(E, 2, 8, H, W)``: the current arm configuration with both parts in the fixture.
@@ -722,7 +776,7 @@ class ExpertAssemblyPolicy:
                     roles[e, p.agent_id] = p.mode
         self.expert.set_roles(roles)
 
-    def decide(self, now: float) -> Dict[str, Tensor]:
+    def decide(self, now: float, nbrs: Optional[SphereTable] = None) -> Dict[str, Tensor]:
         self.expert.update()
         self.n_decisions += 1
         return {"A": self.expert.plan(self.H), "prim": self.expert.primitive(),
@@ -734,29 +788,82 @@ class LearnedAssemblyPolicy:
 
     Every arm is one clone of the batch (``E * 2`` clones with Siamese weights).
     The clone sees its wrist and third-person RGB-D views stacked into 8
-    channels, ``S_t`` from :meth:`DualArmAssemblyEnv.proprio` and the base-frame
-    offset to its current goal; its chunks are normalized base-frame twists and
-    gripper commands (``d_a = 7``). Downlinks of env ``e`` are routed to clones
-    ``2 e`` and ``2 e + 1``.
+    channels, ``S_t`` from :meth:`DualArmAssemblyEnv.proprio` (with its own
+    ``sigma_bar`` and the executor's braking flag) and the base-frame offset to
+    its current goal; ``a_bar_t`` is the twist setpoint the executor dispatched
+    last (normalized like an action), exactly as recorded in the training data.
+    Its chunks are normalized base-frame twists and gripper commands
+    (``d_a = 7``). Downlinks of env ``e`` are routed to clones ``2 e`` and ``2 e + 1``.
+
+    With ``stage_a`` every decision runs GUIDEDSOLVE on the twist-space
+    polyhedron of :func:`~cma_vpa.safety.arm_stage_a.build_arm_stage_a_polytope`
+    (6 constrained channels per knot, the gripper passes through), built so that
+    the arm executor accepts the chunk unchanged (Proposition 6): ``pin="latency"``
+    fixes knot 0 at the current twist and the knots in flight until the chunk
+    switch (:attr:`latency`, set by :class:`AssemblyRunner`); ``shares="heard"``
+    keeps the share of every heard sphere pair along the reference (the previous
+    chunk shifted to now); spheres count as heard exactly as in the executor's
+    Stage B; the velocity attenuation enters before the last projection.
+
+    ``mode_source``: ``"master"`` (mode tokens from the downlinks), ``"independent"``
+    (each arm draws its own role token once per mission and ignores downlinks, so
+    the plan is the null plan: Proposition 7(b)), ``"fixed"`` (token 0, null plan).
     """
 
-    def __init__(self, env: DualArmAssemblyEnv, clone, generator: Optional[torch.Generator] = None):
+    MODE_SOURCES = ("master", "independent", "fixed")
+    PINS = ("latency", "knot0", "none")
+
+    def __init__(self, env: DualArmAssemblyEnv, clone, generator: Optional[torch.Generator] = None, *,
+                 stage_a: bool = False, backend: Optional[str] = None, nu: Optional[List[float]] = None,
+                 mode_source: str = "master", pin: str = "latency", shares: str = "heard", latency: float = 0.0,
+                 executor: Optional[ArmExecutor] = None):
         from ..models import HashedTextEmbedder
 
         cfg = clone.cfg
         if cfg.action_dim != 7:
             raise ValueError("the T2 clone needs action_dim = 7 (CloneConfig.arm())")
+        if mode_source not in self.MODE_SOURCES:
+            raise ValueError(f"mode_source must be one of {self.MODE_SOURCES}")
+        if pin not in self.PINS:
+            raise ValueError(f"pin must be one of {self.PINS}")
         self.env, self.clone, self.g, self.H = env, clone, generator, cfg.horizon
+        self.stage_a, self.backend, self.nu, self.mode_source = stage_a, backend, nu, mode_source
+        self.pin, self.shares, self.latency, self.executor = pin, shares, latency, executor
         E = env.num_envs
-        emb = HashedTextEmbedder(cfg.text_dim)([INSTRUCTIONS[i] for i in env.instructions for _ in range(2)])
-        text = emb.to(clone.mu_z.device)
+        self.texts = [INSTRUCTIONS[i] for i in env.instructions for _ in range(2)]
+        text = HashedTextEmbedder(cfg.text_dim)(self.texts).to(self.device)
         goals = env.goal_frames(cfg.image_size).float()
-        clone.reset_mission(text, milestone_frames=goals.reshape(E * 2, 1, *goals.shape[2:]).to(clone.mu_z.device),
+        clone.reset_mission(text, milestone_frames=goals.reshape(E * 2, 1, *goals.shape[2:]).to(self.device),
                             agent_ids=list(range(E * 2)))
+        if mode_source == "independent":
+            clone.u_M = torch.randint(0, 2, (E * 2,), generator=generator).to(clone.u_M)
+        #: optional ``observer(frames, s_t, rel_goal, now, polytope, guidance_kw)`` called after every decision
+        self.observer = None
         self.n_decisions = 0
-        self.braking: Optional[Tensor] = None
+        self.prev_Xi: Optional[Tensor] = None
+        self.prev_stamp = 0.0
+        self.lam: Optional[Tensor] = None
+        self.timing: Dict[str, list] = {"decide_ms": [], "render_ms": [], "network_ms": [], "build_ms": [],
+                                        "qp_ms": [], "qp_clone_ms": []}
+        self.stage_a_stats = {"decisions": 0, "guided": 0, "unguided": 0, "native_fallbacks": 0,
+                              "native_infeasible": 0, "backend": None}
 
-    def on_downlink(self, msgs: List[List[bytes]], now: float) -> None:
+    @property
+    def device(self) -> torch.device:
+        return self.clone.mu_z.device
+
+    @property
+    def safety(self):
+        if self.executor is not None:
+            return self.executor.cfg
+        from ..safety.arm_barrier import arm_safety_params
+        return arm_safety_params(self.env.cfg.limits, self.env.cfg.spheres)
+
+    def on_downlink(self, msgs: List[List[bytes]], now: float, plan_override: Optional[Tensor] = None) -> None:
+        """Downlinks per env (team-local agent ids); ``plan_override (E * 2, d_pi)`` replaces the RVQ plans
+        (unquantized plans out of band, variant V1_FP16)."""
+        if self.mode_source != "master":
+            return
         flat = []
         for e, per_env in enumerate(msgs):
             for raw in per_env:
@@ -767,19 +874,152 @@ class LearnedAssemblyPolicy:
                 flat.append(DownlinkPacket(agent_id=2 * e + p.agent_id, seq=p.seq, timestamp=p.timestamp, mode=p.mode,
                                            milestone=p.milestone, code=p.code, sigma_code=p.sigma_code,
                                            validity_code=p.validity_code, status=p.status).pack())
-        self.clone.on_downlink(flat, now)
+        self.clone.on_downlink(flat, now, plan_override=plan_override)
 
-    def decide(self, now: float) -> Dict[str, Tensor]:
-        env, clone = self.env, self.clone
+    def uplinks(self, now: float, flags: Optional[Tensor] = None) -> List[bytes]:
+        """35-byte uplinks of every arm (agent id ``2 e + a``)."""
+        return self.clone.uplinks(now, flags)
+
+    def dispatched(self) -> Tensor:
+        """``a_bar_t (E * 2, 7)``: the executor's last twist setpoint and gripper command, normalized."""
+        E = self.env.num_envs
+        if self.executor is None:
+            return torch.zeros(E * 2, 7)
+        a = self.env.to_action(self.executor.last_twist.view(E, 2, 6), self.executor.last_gripper.view(E, 2))
+        return a.reshape(E * 2, 7).clamp(-1, 1).float()
+
+    def n_pin(self, now: float) -> Optional[int]:
+        if self.pin == "none":
+            return None
+        if self.pin == "knot0":
+            return 1
+        latency = 0.0 if self.n_decisions == 0 else self.latency      # the first chunk is used at once
+        return int(committed_knots(now, latency, self.env.T_c))
+
+    def build_polytope(self, now: float, nbrs: SphereTable):
+        """``P_t`` of every arm from the current state, the shifted previous chunk and the heard spheres."""
+        env, H = self.env, self.H
         E = env.num_envs
-        frames = env.render_agents(clone.cfg.image_size).float().reshape(E * 2, -1, *clone.cfg.image_size)
+        sim = env.sim
+        p, R = sim.p.reshape(E * 2, 3), sim.R.reshape(E * 2, 3, 3)
+        xi_hat = torch.cat([sim.v, sim.w], -1).reshape(E * 2, 6)
+        if self.prev_Xi is not None:
+            Xi_ref = shift_reference(self.prev_Xi, (now - self.prev_stamp) / env.T_c)
+        else:
+            Xi_ref = xi_hat.unsqueeze(1).expand(-1, H, -1).clone()
+        age = now - nbrs.stamp
+        nb_pos = nbrs.pos + nbrs.vel * age.unsqueeze(-1)
+        own = p.unsqueeze(1) + torch.einsum("bij,sj->bsi", R, env.cfg.spheres.offset_tensor(p.dtype))
+        dist = torch.linalg.vector_norm(own.unsqueeze(2) - nb_pos.unsqueeze(1), dim=-1).amin(1)
+        cfg = self.safety
+        timeout = self.executor.config.nbr_timeout if self.executor is not None else math.inf
+        heard = nbrs.present & (dist <= cfg.R_link) & (age <= timeout)       # Stage B's heard rule
+        return build_arm_stage_a_polytope(p, R, xi_hat, Xi_ref, nb_pos, nbrs.vel, nbrs.radius, env.twist_chunk_map(),
+                                          heard=heard, spheres=env.cfg.spheres, limits=env.cfg.limits, cfg=cfg,
+                                          n_pin=self.n_pin(now), shares=self.shares)
+
+    def decide(self, now: float, nbrs: Optional[SphereTable] = None) -> Dict[str, Tensor]:
+        env, clone = self.env, self.clone
+        E, cfg, dev = env.num_envs, clone.cfg, self.device
+        t0 = time.perf_counter()
+        frames = env.render_agents(cfg.image_size).float().reshape(E * 2, -1, *cfg.image_size).to(dev)
+        t1 = time.perf_counter()
+        if self.executor is not None:
+            clone.set_dispatched(self.dispatched().to(dev))
+            braking = self.executor.brake.active.view(E, 2)
+        else:
+            braking = None
         sb = clone.filter.sigma_bar if clone.filter.sigma_bar is not None else torch.zeros(E * 2)
-        S = env.proprio(sb.view(E, 2).double(), self.braking).reshape(E * 2, -1)
-        out = clone.decide(frames.to(clone.mu_z.device), S.to(clone.mu_z.device),
-                           env.rel_goal_base().reshape(E * 2, 3).float().to(clone.mu_z.device), now, generator=self.g)
+        s_t = env.proprio(sb.detach().cpu().view(E, 2).double(), braking).reshape(E * 2, -1).to(dev)
+        rel_goal = env.rel_goal_base().reshape(E * 2, 3).float().to(dev)
+        poly, build_ms = None, 0.0
+        if self.stage_a and nbrs is not None:
+            tb = time.perf_counter()
+            poly = self.build_polytope(now, nbrs)
+            build_ms = (time.perf_counter() - tb) * 1e3
+        kw = None
+        if poly is not None:
+            kw = {"n_channels": 6, "backend": self.backend}
+            if self.nu is not None:
+                kw["nu"] = list(self.nu)
+        t2 = time.perf_counter()
+        out = clone.decide(frames, s_t, rel_goal, now, polytope=poly, lam0=self.lam, generator=self.g, guidance_kw=kw)
+        t3 = time.perf_counter()
+        qp_ms = 0.0
+        if out.guided is not None:
+            gd = out.guided
+            self.lam = gd.lam
+            qp_ms = gd.qp_ms
+            st = self.stage_a_stats
+            st["decisions"] += 1
+            st["guided"] += int(gd.guided.sum())
+            st["unguided"] += int((~gd.guided).sum())
+            st["native_fallbacks"] += gd.native_fallbacks
+            st["native_infeasible"] += gd.native_infeasible
+            st["backend"] = gd.backend
+            if gd.qp_element_ms is not None:
+                self.timing["qp_clone_ms"].extend(gd.qp_element_ms.tolist())
+        A = out.chunk.to(device="cpu", dtype=torch.float64)                  # (E * 2, H, 7)
+        self.prev_Xi = env.twist_chunk_map().to_world(A[..., :6])
+        self.prev_stamp = now
         self.n_decisions += 1
-        A = out.chunk.double().cpu().view(E, 2, self.H, 7)
-        return {"A": A, "prim": out.primitive.cpu().view(E, 2), "H_val": out.H_val.cpu().view(E, 2)}
+        t4 = time.perf_counter()
+        tm = self.timing
+        tm["render_ms"].append((t1 - t0) * 1e3)
+        tm["build_ms"].append(build_ms)
+        tm["qp_ms"].append(qp_ms)
+        tm["network_ms"].append((t3 - t2) * 1e3 - qp_ms)
+        tm["decide_ms"].append((t4 - t0) * 1e3)
+        if self.observer is not None:
+            self.observer(frames, s_t, rel_goal, now, poly, kw)
+        return {"A": A.view(E, 2, self.H, 7), "prim": out.primitive.cpu().view(E, 2),
+                "H_val": out.H_val.cpu().view(E, 2), "sigma_bar": out.sigma_bar.detach().cpu().view(E, 2)}
+
+
+class LearnedAssemblyMaster:
+    """Trained master (:class:`~cma_vpa.models.MasterPlanner`) for T2: one team of two arms per env.
+
+    Each cycle decodes the 35-byte uplinks of arms ``2 e``, ``2 e + 1`` (global
+    clone ids) into the slots of env ``e``, runs ``J_Omega`` on all envs as one
+    batch, samples the global mode once per mission (and keeps it), and packs
+    one 36-byte downlink per arm with the team-local agent id (0 or 1), as
+    :class:`AssemblyModeMaster` does.
+    """
+
+    uses_uplinks = True
+
+    def __init__(self, planner, rvq, c_tilde: Tensor, z_goal: Tensor, num_envs: int, validity_s: float = 1.5,
+                 generator: Optional[torch.Generator] = None):
+        self.planner, self.rvq, self.E = planner, rvq, num_envs
+        self.c_tilde = c_tilde.reshape(num_envs, 2, -1)[:, 0]                     # one instruction per env
+        self.z_goal = z_goal.reshape(num_envs, 2, -1)
+        self.validity_s, self.g = validity_s, generator
+        self.u_g: Optional[Tensor] = None
+        self.last_plan: Optional[Tensor] = None
+        self.n_cycles = 0
+        if hasattr(planner, "reset_mission"):
+            planner.reset_mission()
+
+    @torch.no_grad()
+    def cycle(self, now: float, uplinks: List[bytes]) -> List[List[bytes]]:
+        E = self.E
+        dec = [self.planner.decode_uplinks(uplinks, [2 * e, 2 * e + 1], self.rvq) for e in range(E)]
+        ref = self.c_tilde
+        x_hat = torch.stack([d["x_hat"] for d in dec]).to(ref)
+        sigma = torch.stack([d["sigma"] for d in dec]).to(ref)
+        present = torch.stack([d["present"] for d in dec]).to(ref.device)
+        first = self.u_g is None
+        if first:
+            out = self.planner(x_hat, sigma, present, self.c_tilde, self.z_goal.to(ref), generator=self.g)
+            self.u_g = out.u_g
+        else:
+            out = self.planner(x_hat, sigma, present, self.c_tilde, self.z_goal.to(ref), u_g=self.u_g)
+        out.codes = self.rvq.encode(out.plan)
+        self.last_plan = out.plan.detach().cpu().reshape(E * 2, -1)
+        self.n_cycles += 1
+        from ..comm.packet import DN_NEW_EPOCH
+        return [self.planner.downlinks(out, [0, 1], now, torch.ones(2, dtype=torch.long), self.validity_s, team=e,
+                                       status=DN_NEW_EPOCH if first else 0) for e in range(E)]
 
 
 @dataclass
@@ -800,6 +1040,10 @@ class AssemblyResult:
     wall_time: float
     executor_latency: Dict[str, float]
     records: List[dict] = field(default_factory=list)
+    active_by_env: Optional[Tensor] = None       # (E,) arm-ticks with an active share
+    infeasible_by_env: Optional[Tensor] = None   # (E,) arm-ticks with an infeasible Stage-B QP
+    braking_by_env: Optional[Tensor] = None      # (E,) arm-ticks in the braking fallback
+    fallbacks_by_env: Optional[Tensor] = None    # (E,) fallback onsets
 
 
 class AssemblyRunner:
@@ -808,14 +1052,20 @@ class AssemblyRunner:
     def __init__(self, env: DualArmAssemblyEnv, policy, master=None, *, f_master: float = 2.0, f_dec: float = 30.0,
                  latency: float = 0.015, packet_loss: float = 0.0, stage_b: bool = True,
                  executor_cfg: Optional[ArmExecutorConfig] = None, record: bool = False,
-                 generator: Optional[torch.Generator] = None):
+                 generator: Optional[torch.Generator] = None, expert_mix: Optional[float] = None,
+                 expert_policy=None):
         self.env, self.policy, self.master = env, policy, master
         self.f_master, self.f_dec, self.latency, self.packet_loss = f_master, f_dec, latency, packet_loss
         self.stage_b, self.record = stage_b, record
+        self.expert_mix, self.expert_policy = expert_mix, expert_policy
         self.g = generator or torch.Generator().manual_seed(env.cfg.seed + 7)
         E = env.num_envs
         ec = executor_cfg or ArmExecutorConfig(limits=env.cfg.limits, spheres=env.cfg.spheres, H=policy.H)
         self.executor = ArmExecutor(E * 2, env.cfg.spheres.n, ec, arm_ids=torch.arange(2).repeat(E))
+        if hasattr(policy, "executor"):
+            policy.executor = self.executor          # a_bar_t, braking flags and Stage B's parameters
+        if hasattr(policy, "latency"):
+            policy.latency = latency                 # Stage A pins the knots that are in flight
         S = env.cfg.spheres.n
         self.S = S
         dt = torch.float64
@@ -874,6 +1124,25 @@ class AssemblyRunner:
                            radius=self._flat(self.store_rad.flip(1)), flags=self._flat(self.store_flags.flip(1)),
                            stamp=self._flat(stamp), present=self._flat(present))
 
+    def snapshot(self, s: float) -> Dict[str, object]:
+        """State of every env at a decision: what the clones observe and the scene their views are rendered from.
+
+        ``S`` is :meth:`DualArmAssemblyEnv.proprio` with ``sigma_bar = 0`` and the executor's
+        braking flags, ``a_bar`` the dispatched twist setpoint (normalized), ``rel_goal`` the
+        base-frame goal offset; ``sph`` and ``prox`` are the sphere centres and proximal link
+        points (:func:`render_arm_views`).
+        """
+        env, ex, sim = self.env, self.executor, self.env.sim
+        E = env.num_envs
+        braking = ex.brake.active.view(E, 2)
+        a_bar = env.to_action(ex.last_twist.view(E, 2, 6), ex.last_gripper.view(E, 2)).clamp(-1, 1).float()
+        return {"t": s, "q": sim.q.clone(), "p": sim.p.clone(), "R": sim.R.clone(), "v": sim.v.clone(),
+                "w": sim.w.clone(), "grip": sim.grip.clone(), "part_pos": env.part_pos.clone(),
+                "attached": env.part_attached.clone(), "placed": env.part_placed.clone(),
+                "n_placed": env.n_placed.clone(), "sph": sim.sphere_state().center.clone(),
+                "prox": sim.proximal_points().clone(), "S": env.proprio(None, braking).clone(),
+                "rel_goal": env.rel_goal_base().float().clone(), "a_bar": a_bar, "braking": braking.clone()}
+
     def _publish(self, stamp: float, A: Tensor, H_val: Tensor) -> None:
         env = self.env
         E, H = env.num_envs, A.shape[2]
@@ -891,6 +1160,10 @@ class AssemblyRunner:
         next_master = next_dec = 0.0
         interventions: List[Tensor] = []
         infeasible = active_ticks = braking_ticks = 0
+        E = env.num_envs
+        act_e = torch.zeros(E, dtype=torch.long)
+        inf_e = torch.zeros(E, dtype=torch.long)
+        brk_e = torch.zeros(E, dtype=torch.long)
         records = []
         wall0 = time.perf_counter()
         self._send(0.0)
@@ -899,19 +1172,29 @@ class AssemblyRunner:
             s = n * Tc
             nbr = self._receive(s)
             if self.master is not None and s + 1e-9 >= next_master:
-                msgs = self.master.cycle(s)
+                if getattr(self.master, "uses_uplinks", False):
+                    msgs = self.master.cycle(s, self.policy.uplinks(s, ex.flags))
+                else:
+                    msgs = self.master.cycle(s)
                 self.policy.on_downlink(msgs, s + 0.005)
+                if self.expert_policy is not None and self.expert_policy is not self.policy:
+                    self.expert_policy.on_downlink(msgs, s + 0.005)
                 next_master += 1.0 / self.f_master
             if s + 1e-9 >= next_dec:
-                out = self.policy.decide(s)
+                snap = self.snapshot(s) if self.record else None
+                out = self.policy.decide(s, nbr)
+                label_A, label_prim = out["A"], out["prim"]
+                if self.expert_policy is not None and self.expert_policy is not self.policy:
+                    e_out = self.expert_policy.decide(s, nbr)                 # privileged relabelling
+                    label_A, label_prim = e_out["A"], e_out["prim"]
+                    if self.expert_mix:
+                        use_e = torch.rand(env.num_envs, 2, generator=self.g) < self.expert_mix
+                        out = {**out, "A": torch.where(use_e[..., None, None], e_out["A"], out["A"].to(e_out["A"]))}
                 vis = s if n == 0 else s + self.latency
                 self.pending.append((vis, s, out["A"], out["H_val"]))
-                if self.record:
-                    records.append({"t": s, "q": env.sim.q.clone(), "p": env.sim.p.clone(), "R": env.sim.R.clone(),
-                                    "v": env.sim.v.clone(), "w": env.sim.w.clone(), "grip": env.sim.grip.clone(),
-                                    "part_pos": env.part_pos.clone(), "attached": env.part_attached.clone(),
-                                    "placed": env.part_placed.clone(), "n_placed": env.n_placed.clone(),
-                                    "A": out["A"].clone(), "prim": out["prim"].clone()})
+                if snap is not None:
+                    snap.update(A=label_A.clone(), prim=label_prim.clone(), A_exec=out["A"].clone())
+                    records.append(snap)
                 next_dec += 1.0 / self.f_dec
             while self.pending and self.pending[0][0] <= s + 1e-9:
                 _, stamp, A, H_val = self.pending.pop(0)
@@ -928,6 +1211,9 @@ class AssemblyRunner:
             active_ticks += int(on.sum())
             infeasible += int((~cmd.stage_b_ok).sum())
             braking_ticks += int(cmd.braking.sum())
+            act_e += on.view(E, 2).sum(1)
+            inf_e += (~cmd.stage_b_ok).view(E, 2).sum(1)
+            brk_e += cmd.braking.view(E, 2).sum(1)
             if bool(on.any()):
                 interventions.append(cmd.sphere_intervention[on])
             self._send(s + Tc)
@@ -942,7 +1228,10 @@ class AssemblyRunner:
                               infeasible_ticks_pct=100.0 * infeasible / max(1, (n + 1) * env.num_envs * 2),
                               fallback_events=len(ex.events), braking_ticks=braking_ticks, ticks=n + 1,
                               sim_time=(n + 1) * Tc, wall_time=time.perf_counter() - wall0,
-                              executor_latency=ex.latency_stats(), records=records)
+                              executor_latency=ex.latency_stats(), records=records, active_by_env=act_e,
+                              infeasible_by_env=inf_e, braking_by_env=brk_e,
+                              fallbacks_by_env=torch.bincount(torch.tensor([ev["index"] // 2 for ev in ex.events],
+                                                                           dtype=torch.long), minlength=E)[:E])
 
 
 # ---------------------------------------------------------------------------

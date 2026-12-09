@@ -2,12 +2,15 @@
 # Copyright (C) 2026 SLING AI Inc.
 """Staged training pipeline (Section 4.8): losses, data and the five stages.
 
-One command runs expert collection and Stages 1-5 for Task T1 with checkpoints,
-JSON metrics and a deployable bundle (:mod:`cma_vpa.training.pipeline`)::
+One command runs expert collection and Stages 1-5 with checkpoints, JSON metrics
+and a deployable bundle (:mod:`cma_vpa.training.pipeline`), for Task T1 and, with
+the arm clone and :mod:`cma_vpa.training.t2_task`, for Task T2::
 
     python run_t1_training.py --profile smoke  --out runs/smoke      # tiny networks, minutes on a CPU
     python run_t1_training.py --profile ncp-l4 --out runs/t1         # full networks, one NVIDIA L4
     python run_sitl_demo.py --checkpoint runs/t1/bundle.pt --eval-suite t1
+    python run_t2_training.py --profile ncp-l4 --out runs/t2         # dual-arm assembly
+    python run_sitl_demo.py --task t2 --checkpoint runs/t2/bundle.pt --eval-suite t2
 
 The stage scripts remain available one by one (each loads the previous checkpoint)::
 

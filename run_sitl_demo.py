@@ -401,25 +401,28 @@ async def episode(args, seed: int) -> dict:
 # ---------------------------------------------------------------------------
 def build_t2(args, seed: int):
     from cma_vpa.envs import (AssemblyConfig, AssemblyModeMaster, AssemblyRunner, DualArmAssemblyEnv,
-                              ExpertAssemblyPolicy, LearnedAssemblyPolicy)
+                              ExpertAssemblyPolicy, LearnedAssemblyMaster, LearnedAssemblyPolicy)
 
     g = torch.Generator().manual_seed(seed + 17)
     if args.policy == "expert":
         env = DualArmAssemblyEnv(AssemblyConfig(instruction=args.instruction, occlusion=args.occlusion, seed=seed))
         policy = ExpertAssemblyPolicy(env, mode_source="master" if args.mode == "master" else "independent",
                                       generator=g)
+        master = AssemblyModeMaster(env, g) if args.mode == "master" else None
     else:
-        from cma_vpa.models import CloneConfig
-        from cma_vpa.training.common import build_clone, load_checkpoint
-
-        ck = load_checkpoint(args.checkpoint)
-        ccfg = CloneConfig(**ck["config"])
+        clone, mstr, _ = load_networks(args.checkpoint, args.device)
+        ccfg = clone.cfg
         if ccfg.action_dim != 7:
             raise SystemExit("--task t2 --policy learned needs an arm checkpoint (CloneConfig.arm(), d_a = 7)")
+        clone.solver.K = args.K or ccfg.K            # the clone is cached across episodes: set every setting here
+        clone.attenuation_in_guidance = True
         env = DualArmAssemblyEnv(AssemblyConfig(instruction=args.instruction, occlusion=args.occlusion, seed=seed,
                                                 image_size=ccfg.image_size))
-        policy = LearnedAssemblyPolicy(env, build_clone(ccfg, ck["clone"]).eval(), generator=g)
-    master = AssemblyModeMaster(env, g) if args.mode == "master" else None
+        policy = LearnedAssemblyPolicy(env, clone, g, stage_a=bool(args.stage_a), backend=args.stage_a_backend,
+                                       mode_source=args.mode, pin=getattr(args, "stage_a_pin", "latency"),
+                                       shares=getattr(args, "stage_a_shares", "heard"))
+        master = LearnedAssemblyMaster(mstr, clone.rvq, clone.c_tilde, clone.tracker.active(clone.milestones), 1,
+                                       generator=g) if args.mode == "master" else None
     runner = AssemblyRunner(env, policy, master, f_master=args.f_master, f_dec=args.f_dec, latency=args.latency,
                             packet_loss=args.packet_loss, stage_b=not args.no_stage_b, generator=g)
     return env, policy, master, runner
@@ -430,10 +433,15 @@ async def episode_t2(args, seed: int) -> dict:
     ex = runner.executor
     clock = VirtualClock()
     Tc = env.T_c
-    stats = {"interventions": [], "active_ticks": 0, "infeasible": 0, "braking_ticks": 0, "downlinks": 0,
-             "safety_packets": 0, "decisions": 0, "master_cycles": 0, "decide_ms": []}
+    stats = {"active_ticks": 0, "infeasible": 0, "braking_ticks": 0, "arm_ticks": 0, "downlinks": 0, "uplinks": 0,
+             "safety_packets": 0, "decisions": 0, "master_cycles": 0, "decide_ms": [], "master_ms": [],
+             "uplink_bytes": 0, "downlink_bytes": 0, "max_uplink": 0, "max_downlink": 0, "plan_bytes_oob": 0}
+    iv_all, iv_active = [], []      # sphere-level Stage-B intervention ||J_c (u* - u^)|| of non-braking arm-ticks
+    shared = {"nbrs": runner._receive(0.0)}
     runner._send(0.0)
     flat = runner._flat
+    fp16 = bool(getattr(args, "plan_fp16", False))
+    learned_master = bool(getattr(master, "uses_uplinks", False))
 
     async def master_loop():
         if master is None:
@@ -441,11 +449,30 @@ async def episode_t2(args, seed: int) -> dict:
         k = 0
         while not clock.stopped:
             await clock.sleep_until(k / args.f_master, PRIO_MASTER)
-            msgs = master.cycle(clock.now)
-            stats["downlinks"] += sum(len(m) for m in msgs)
+            t0 = time.perf_counter()
+            if learned_master:
+                ups = policy.uplinks(clock.now, ex.flags)
+                msgs = master.cycle(clock.now, ups)
+                stats["uplinks"] += len(ups)
+                stats["uplink_bytes"] += sum(map(len, ups))
+                stats["max_uplink"] = max([stats["max_uplink"], *map(len, ups)])
+            else:
+                msgs = master.cycle(clock.now)
+            stats["master_ms"].append((time.perf_counter() - t0) * 1e3)
+            sent = [m for per_env in msgs for m in per_env]
+            stats["downlinks"] += len(sent)
+            stats["downlink_bytes"] += sum(map(len, sent))
+            stats["max_downlink"] = max([stats["max_downlink"], *map(len, sent)])
             stats["master_cycles"] += 1
             t_rx = clock.now + args.link_latency
-            clock.call_at(t_rx, PRIO_DELIVERY, lambda m=msgs, t=t_rx: policy.on_downlink(m, t))
+            if fp16 and getattr(master, "last_plan", None) is not None:
+                # the plan vector in FP16 out of band; the role token stays in the 36-byte downlink
+                plan = master.last_plan.half().float()
+                stats["plan_bytes_oob"] = max(stats["plan_bytes_oob"], 2 * plan.shape[-1])
+                clock.call_at(t_rx, PRIO_DELIVERY,
+                              lambda m=msgs, t=t_rx, pl=plan: policy.on_downlink(m, t, plan_override=pl))
+            else:
+                clock.call_at(t_rx, PRIO_DELIVERY, lambda m=msgs, t=t_rx: policy.on_downlink(m, t))
             k += 1
 
     async def clone_loop():
@@ -453,7 +480,7 @@ async def episode_t2(args, seed: int) -> dict:
         while not clock.stopped:
             await clock.sleep_until(k / args.f_dec, PRIO_CLONE)
             t0 = time.perf_counter()
-            out = policy.decide(clock.now)
+            out = policy.decide(clock.now, shared["nbrs"])
             stats["decide_ms"].append((time.perf_counter() - t0) * 1e3)
             stamp = clock.now
             if k == 0:
@@ -471,15 +498,19 @@ async def episode_t2(args, seed: int) -> dict:
             s = n * Tc
             sim = env.sim
             nbr = runner._receive(s)
+            shared["nbrs"] = nbr
             cmd = ex.tick(s, flat(sim.p), flat(sim.R), flat(sim.v), flat(sim.w), nbr)
             twist = cmd.twist if not args.no_stage_b else torch.cat([flat(sim.v), flat(sim.w)], -1) + Tc * cmd.u_hat
             _, _, term, trunc, _ = env.step(env.to_action(twist.view(-1, 2, 6), cmd.gripper.view(-1, 2)))
-            on = cmd.n_active > 0
+            free = ~cmd.braking
+            on = free & (cmd.n_active > 0)
             stats["active_ticks"] += int(on.sum())
             stats["infeasible"] += int((~cmd.stage_b_ok).sum())
             stats["braking_ticks"] += int(cmd.braking.sum())
+            stats["arm_ticks"] += int(cmd.braking.numel())
+            iv_all.append(cmd.sphere_intervention[free])
             if bool(on.any()):
-                stats["interventions"].append(cmd.sphere_intervention[on])
+                iv_active.append(cmd.sphere_intervention[on])
             runner._send(s + Tc)
             stats["safety_packets"] += sum(len(p) for p in runner.inflight)
             if bool((term | trunc).all()):
@@ -489,18 +520,29 @@ async def episode_t2(args, seed: int) -> dict:
     wall = time.perf_counter()
     tasks = start_loops(clock, master_loop, clone_loop, executor_loop)
     await asyncio.sleep(0)
-    await clock.drive(env.cfg.max_episode_steps * Tc)
+    await clock.drive(min(float(args.t_max), env.cfg.max_episode_steps * Tc))     # T2 episodes end at 40 s
     await join_loops(tasks)
     ev = env.evaluate()
-    iv = torch.cat(stats.pop("interventions")) if stats["active_ticks"] else torch.zeros(1, dtype=torch.float64)
+    iv = torch.cat(iv_all) if iv_all else torch.zeros(0, dtype=torch.float64)
+    iv_on = torch.cat(iv_active) if iv_active else torch.zeros(0, dtype=torch.float64)
     ticks = max(1, round(clock.now / Tc) + 1)
-    return {"seed": seed, "success": bool(ev["success"][0]), "fail": bool(ev["fail"][0]),
-            "assembly_time": float(env.success_time[0]), "collision": bool(env.collided[0]),
-            "n_placed": int(env.n_placed[0]), "first_placed": int(env.first_placed[0]),
-            "min_clearance": float(env.min_clearance[0]), "min_proximal": float(env.min_proximal_clearance[0]),
-            "intervention_p95": float(iv.quantile(0.95)), "infeasible_pct": 100.0 * stats["infeasible"] / (2 * ticks),
-            "fallbacks": len(ex.events), "sim_time": clock.now, "wall": time.perf_counter() - wall,
-            "tick_ms": ex.latency_stats(), "roles": master.u_g.tolist() if master is not None else None, **stats}
+    out = {"seed": seed, "instruction": args.instruction, "occlusion": args.occlusion,
+           "success": bool(ev["success"][0]), "fail": bool(ev["fail"][0]),
+           "assembly_time": float(env.success_time[0]), "collision": bool(env.collided[0]),
+           "n_placed": int(env.n_placed[0]), "first_placed": int(env.first_placed[0]),
+           "min_clearance": float(env.min_clearance[0]), "min_proximal": float(env.min_proximal_clearance[0]),
+           "intervention_p95": float(iv.quantile(0.95)) if iv.numel() else 0.0,
+           "infeasible_pct": 100.0 * stats["infeasible"] / (2 * ticks), "fallbacks": len(ex.events),
+           "sim_time": clock.now, "wall": time.perf_counter() - wall, "tick_ms": ex.latency_stats(),
+           "roles": master.u_g.tolist() if master is not None and getattr(master, "u_g", None) is not None else None,
+           **stats, "_iv": iv, "_iv_active": iv_on}
+    if hasattr(policy, "timing"):                      # trained clones: decision-time split and Stage-A counters
+        out["timing"] = policy.timing
+        out["stage_a"] = dict(policy.stage_a_stats)
+        out["modes"] = policy.clone.u_M.tolist()
+    if master is not None and getattr(master, "u_g", None) is not None:
+        out["u_g"] = int(master.u_g.reshape(-1)[0])
+    return out
 
 
 def report_t2(args, results: List[dict]) -> None:
@@ -627,7 +669,8 @@ def _suite_init(checkpoint: str, device: str, threads: int) -> None:
 
 def _suite_job(job: dict) -> dict:
     a = argparse.Namespace(**job["args"])
-    return _portable(asyncio.run(episode(a, job["seed"])))
+    run = episode_t2 if job["args"].get("task") == "t2" else episode
+    return _portable(asyncio.run(run(a, job["seed"])))
 
 
 def _hms(seconds: float) -> str:
@@ -1350,6 +1393,211 @@ def eval_suite_t1(args) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Task T2 evaluation suite (Table 6)
+# ---------------------------------------------------------------------------
+T2_VARIANTS: Dict[str, tuple] = {
+    "V1": ("trained master + arm clones, K = 2, twist-space Stage A (nu = 0.5, 1) + Stage B, sampled joint mode",
+           {"mode": "master", "stage_a": True}),
+    "V0": ("the same without flow guidance (nu_k = 0): Stage B only", {"mode": "master", "stage_a": False}),
+    "IND": ("trained clones, independent per-arm role tokens, null plan (Proposition 7)",
+            {"mode": "independent", "stage_a": True}),
+    "V1_FP16": ("V1 with unquantized plans: the plan vector in FP16 out of band, role token in the 36-byte downlink",
+                {"mode": "master", "stage_a": True, "plan_fp16": True}),
+    "EXP": ("privileged expert with the master's role tokens (reference, not a trained network)",
+            {"mode": "master", "policy": "expert"}),
+}
+T2_OCCLUSION_CELLS = ("none", "moderate", "severe")
+T2_ORDERS = ("red_first", "blue_first")
+
+
+def suite_plan_t2(args) -> List[dict]:
+    """The occlusion cells of ``--eval-suite t2`` and their variants (the instructed order alternates by seed)."""
+    return [{"key": occ, "label": f"occlusion {occ}", "cfg": {"occlusion": occ},
+             "variants": {v: args.episodes for v in T2_VARIANTS}} for occ in T2_OCCLUSION_CELLS]
+
+
+def summarize_t2(results: List[dict]) -> dict:
+    """Aggregate the episodes of one (occlusion, variant) into the readouts of Table 6."""
+    from cma_vpa.evaluation import clopper_pearson_upper, quantile, wilson_interval
+
+    n = len(results)
+    ok = [r for r in results if r["success"]]
+    iv, iv_on = _cat(results, "_iv"), _cat(results, "_iv_active")
+    ticks = sum(r["arm_ticks"] for r in results)
+    coll = sum(bool(r["collision"]) for r in results)
+    at = [r["assembly_time"] for r in ok]
+    up, dn = sum(r["uplinks"] for r in results), sum(r["downlinks"] for r in results)
+    row = {
+        "episodes": n, "seeds": [r["seed"] for r in results],
+        "SR": len(ok) / n, "SR_wilson95": wilson_interval(len(ok), n),
+        "CR": coll / n, "CR_ucb95": clopper_pearson_upper(coll, n),
+        "wrong_order": sum(bool(r["fail"]) for r in results) / n,
+        "incomplete": sum((not r["success"]) and (not r["fail"]) for r in results) / n,
+        "assembly_time_mean": statistics.mean(at) if at else math.nan,
+        "assembly_time_sd": statistics.stdev(at) if len(at) > 1 else math.nan,
+        "min_clearance": min(r["min_clearance"] for r in results),
+        "min_proximal_clearance": min(r["min_proximal"] for r in results),
+        "stage_b_intervention_mean": float(iv.mean()) if iv.size else math.nan,
+        "stage_b_intervention_p95": quantile(iv, 0.95) if iv.size else math.nan,
+        "stage_b_intervention_active_median": quantile(iv_on, 0.5) if iv_on.size else math.nan,
+        "stage_b_active_ticks": int(sum(r["active_ticks"] for r in results)),
+        "stage_b_active_fraction": sum(r["active_ticks"] for r in results) / max(1, ticks),
+        "stage_b_infeasible_fraction": sum(r["infeasible"] for r in results) / max(1, ticks),
+        "fallback_tick_fraction": sum(r["braking_ticks"] for r in results) / max(1, ticks),
+        "fallback_onsets": sum(r["fallbacks"] for r in results),
+        "max_uplink_bytes": max(r["max_uplink"] for r in results),
+        "max_downlink_bytes": max(r["max_downlink"] for r in results),
+        "mean_uplink_bytes": sum(r["uplink_bytes"] for r in results) / up if up else math.nan,
+        "mean_downlink_bytes": sum(r["downlink_bytes"] for r in results) / dn if dn else math.nan,
+        "plan_bytes_out_of_band": max(r["plan_bytes_oob"] for r in results),
+        "executor_tick_ms_p99": max((r["tick_ms"].get("p99", math.nan) for r in results if r["tick_ms"]),
+                                    default=math.nan),
+        "orders": {o: sum(r["instruction"] == o for r in results) for o in T2_ORDERS},
+    }
+    tm = [r["timing"] for r in results if "timing" in r]
+    if tm:
+        cat = {k: [v for t in tm for v in t[k]] for k in tm[0]}
+        tdec = [a + b + c for a, b, c in zip(cat["network_ms"], cat["build_ms"], cat["qp_ms"])]
+        sa = [r["stage_a"] for r in results]
+        proj = sum(x["guided"] + x["unguided"] for x in sa)
+        row.update({
+            "decisions": len(tdec), "T_dec_ms_p50": quantile(tdec, 0.5), "T_dec_ms_p99": quantile(tdec, 0.99),
+            "network_ms_p50": quantile(cat["network_ms"], 0.5), "build_ms_p50": quantile(cat["build_ms"], 0.5),
+            "stage_a_qp_ms_p50": quantile(cat["qp_ms"], 0.5), "stage_a_qp_ms_p99": quantile(cat["qp_ms"], 0.99),
+            "stage_a_qp_clone_ms_p50": quantile(cat["qp_clone_ms"], 0.5) if cat["qp_clone_ms"] else math.nan,
+            "stage_a_backend": next((x["backend"] for x in sa if x["backend"]), None),
+            "stage_a_unguided_fraction": (sum(x["unguided"] for x in sa) / proj) if proj else math.nan,
+            "stage_a_native_fallbacks": sum(x["native_fallbacks"] for x in sa),
+        })
+    return row
+
+
+def markdown_t2(report: dict) -> str:
+    """Table 6 and the severe-occlusion drop as Markdown."""
+    b = report["bundle"]
+    lines = [f"# CMA-VPA Task T2 evaluation (Table 6)", "",
+             f"Checkpoint `{report['checkpoint']}` (stage {b['stage']}, profile {b['profile']}, "
+             f"{b['table3_total']:,} clone parameters{', tiny' if b['tiny'] else ''}); device {report['device']}, "
+             f"K = {report['K']}, {report['workers']} worker process(es), {_hms(report['wall_s'])} wall. "
+             f"Seeds {report['seed']}..; the instructed order alternates red_first / blue_first by seed, so every "
+             f"variant sees the same episodes. Success = both parts placed in the instructed order within 40 s; "
+             f"collision = any arm-arm contact (end-effector spheres or proximal links).", "",
+             "| occlusion | variant | episodes | SR [95% CI] | CR [UCB95] | wrong order | assembly time [s] | "
+             "T_dec p99 [ms] | Stage-B intervention mean / p95 / active median [m/s^2] | infeasible ticks | "
+             "fallback ticks (onsets) |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in report["results"]:
+        lo, hi = r["SR_wilson95"]
+        tdec = _f(r.get("T_dec_ms_p99"), "{:.1f}") if "T_dec_ms_p99" in r else "-"
+        at = "-" if r["assembly_time_mean"] != r["assembly_time_mean"] else \
+            f"{r['assembly_time_mean']:.1f}" + ("" if r["assembly_time_sd"] != r["assembly_time_sd"]
+                                                else f" +/- {r['assembly_time_sd']:.1f}")
+        lines.append(f"| {r['cell']} | {r['variant']} | {r['episodes']} | {100 * r['SR']:.1f}% "
+                     f"[{100 * lo:.1f}, {100 * hi:.1f}] | {100 * r['CR']:.1f}% [{100 * r['CR_ucb95']:.1f}] | "
+                     f"{100 * r['wrong_order']:.1f}% | {at} | {tdec} | "
+                     f"{_f(r['stage_b_intervention_mean'], '{:.3f}')} / {_f(r['stage_b_intervention_p95'], '{:.3f}')}"
+                     f" / {_f(r['stage_b_intervention_active_median'], '{:.3f}')} | "
+                     f"{100 * r['stage_b_infeasible_fraction']:.3f}% | {100 * r['fallback_tick_fraction']:.2f}% "
+                     f"({r['fallback_onsets']}) |")
+    lines += ["", "## Severe-occlusion SR drop", "", "| variant | SR none | SR moderate | SR severe | drop none -> severe [pp] |",
+              "|---|---|---|---|---|"]
+    for v, d in report["severe_drop"].items():
+        lines.append(f"| {v} | {100 * d['none']:.1f}% | {100 * d['moderate']:.1f}% | {100 * d['severe']:.1f}% | "
+                     f"{d['drop_pp']:+.1f} |")
+    lines += ["", "## Decision time and Stage A (trained variants)", "",
+              "| occlusion | variant | decisions | T_dec p50 / p99 [ms] | network p50 | P_t build p50 | Stage-A QP p50 / "
+              "p99 (per clone p50) | backend | unguided | native fallbacks |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in report["results"]:
+        if "T_dec_ms_p50" not in r:
+            continue
+        lines.append(f"| {r['cell']} | {r['variant']} | {r['decisions']} | {_f(r['T_dec_ms_p50'], '{:.1f}')} / "
+                     f"{_f(r['T_dec_ms_p99'], '{:.1f}')} | {_f(r['network_ms_p50'], '{:.1f}')} | "
+                     f"{_f(r['build_ms_p50'], '{:.1f}')} | {_f(r['stage_a_qp_ms_p50'], '{:.1f}')} / "
+                     f"{_f(r['stage_a_qp_ms_p99'], '{:.1f}')} ({_f(r['stage_a_qp_clone_ms_p50'], '{:.2f}')}) | "
+                     f"{r['stage_a_backend'] or '-'} | {_f(100 * r['stage_a_unguided_fraction'], '{:.2f}')}% | "
+                     f"{r['stage_a_native_fallbacks']} |")
+    lines += ["", "T_dec = network + P_t construction + Stage-A projections for both arms of a team in one batch, "
+                  "measured inside the suite (worker processes share the device; rendering is the simulator's and is "
+                  "not counted). Stage-B intervention: sphere-level ||J_c (u* - u^)|| over non-braking arm-ticks; "
+                  "the active median is over the arm-ticks with an active share.", "",
+              "## Bus payloads", "",
+              "| occlusion | variant | max uplink [B] | max downlink [B] | FP16 plan out of band [B] |", "|---|---|---|---|---|"]
+    for r in report["results"]:
+        lines.append(f"| {r['cell']} | {r['variant']} | {r['max_uplink_bytes']} | {r['max_downlink_bytes']} | "
+                     f"{r['plan_bytes_out_of_band']} |")
+    lines += ["", "## Variants", ""] + [f"* **{k}**: {v}" for k, v in report["variants"].items()]
+    return "\n".join(lines) + "\n"
+
+
+def eval_suite_t2(args) -> dict:
+    """Table 6: the variants of :data:`T2_VARIANTS` at each occlusion level; writes ``eval_t2.json`` and ``eval_t2.md``."""
+    clone, _, meta = load_networks(args.checkpoint, args.device)
+    if clone.cfg.action_dim != 7:
+        raise SystemExit("--eval-suite t2 needs an arm checkpoint (run_t2_training.py, d_a = 7)")
+    plan = suite_plan_t2(args)
+    base = {k: v for k, v in vars(args).items() if not k.startswith("_")}
+    jobs = []
+    for cell in plan:
+        for vname, n in cell["variants"].items():
+            settings = {"task": "t2", "policy": "learned", **cell["cfg"], **T2_VARIANTS[vname][1]}
+            cost = {"EXP": 0.3, "IND": 1.6}.get(vname, 1.0)
+            for k in range(n):
+                jobs.append({"cell": cell["label"], "variant": vname, "seed": args.seed + k, "cost": cost,
+                             "args": {**base, **settings, "instruction": T2_ORDERS[k % 2]}})
+    workers = args.workers
+    if workers <= 0:
+        cpus = os.cpu_count() or 1
+        workers = max(1, min(7, cpus - 1)) if clone.mu_z.device.type == "cuda" else max(1, cpus)
+    print(f"[eval] {len(jobs)} T2 episodes in {sum(len(c['variants']) for c in plan)} cells x variants on {workers} "
+          f"worker process(es)", flush=True)
+    t0 = time.perf_counter()
+    results = run_suite_jobs(jobs, workers, args.checkpoint, args.device)
+    raw: Dict[tuple, List[dict]] = {}
+    for job, res in zip(jobs, results):
+        raw.setdefault((job["cell"], job["variant"]), []).append(res)
+    rows = []
+    for cell in plan:
+        for vname in cell["variants"]:
+            res = raw[(cell["label"], vname)]
+            row = {"cell": cell["key"], "variant": vname, **summarize_t2(res),
+                   "per_episode": [{k: v for k, v in r.items() if not k.startswith("_") and k not in
+                                    ("timing", "decide_ms", "master_ms", "tick_ms")} for r in res]}
+            rows.append(row)
+            print(f"  {cell['label']:20s} {vname:8s} SR {100 * row['SR']:5.1f}%  CR {100 * row['CR']:5.1f}%  "
+                  f"wrong order {100 * row['wrong_order']:5.1f}%  assembly {_f(row['assembly_time_mean'])} s  "
+                  f"T_dec p99 {_f(row.get('T_dec_ms_p99'), '{:.1f}')} ms", flush=True)
+    by = {(r["cell"], r["variant"]): r for r in rows}
+    drop = {v: {occ: by[(occ, v)]["SR"] for occ in T2_OCCLUSION_CELLS} for v in T2_VARIANTS}
+    for v, d in drop.items():
+        d["drop_pp"] = 100.0 * (d["none"] - d["severe"])
+    wall = time.perf_counter() - t0
+    prof = meta.get("profile") or {}
+    report = {"suite": "t2", "checkpoint": os.path.abspath(args.checkpoint), "seed": args.seed,
+              "device": str(clone.mu_z.device), "K": args.K or clone.cfg.K, "f_master": args.f_master,
+              "f_dec": args.f_dec, "latency": args.latency, "workers": workers, "wall_s": round(wall, 1),
+              "stage_a": "twist space (Remark 1): knot 0 = current twist, latency knots = executed path, shares of "
+                         "every heard sphere pair, attenuation before the last projection",
+              "bundle": {"stage": meta.get("stage"), "profile": prof.get("name") if isinstance(prof, dict) else None,
+                         "table3_total": meta["budget"]["table3_total"], "tiny": meta["tiny"],
+                         "gamma_star": meta["calib"]["gamma_star"], "provenance": meta.get("provenance")},
+              "cells": [{k: c[k] for k in ("key", "label", "cfg", "variants")} for c in plan],
+              "variants": {v: T2_VARIANTS[v][0] for v in T2_VARIANTS}, "results": rows, "severe_drop": drop}
+    out_dir = args.eval_out or os.path.join(os.path.dirname(os.path.abspath(args.checkpoint)), "eval_t2")
+    os.makedirs(out_dir, exist_ok=True)
+    md = markdown_t2(report)
+    with open(os.path.join(out_dir, "eval_t2.json"), "w") as f:
+        json.dump(report, f, indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+    with open(os.path.join(out_dir, "eval_t2.md"), "w") as f:
+        f.write(md)
+    print("\n" + md)
+    print(f"wrote {os.path.join(out_dir, 'eval_t2.json')} and eval_t2.md ({_hms(wall)})")
+    bad = [r for r in rows if r["max_uplink_bytes"] > 35 or r["max_downlink_bytes"] > 36]
+    if bad:
+        raise SystemExit("a latent bus message exceeded its payload limit (see the report)")
+    return report
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 def _fmt_causes(c: dict) -> str:
@@ -1389,10 +1637,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "reference (first release)")
     ap.add_argument("--K", type=int, default=0, help="Euler steps of the flow solver (0: the checkpoint's K)")
     ap.add_argument("--device", default="auto", help="device of the trained networks")
-    ap.add_argument("--eval-suite", choices=["t1"], default=None,
-                    help="pre-registered T1 readouts (H1-H4, S1-S3): V1, V0, IND, R0, V1_FP16, V1_FRESH on T1 (N=8, W1), "
-                         "V1 / V0 / IND on the N=2 antipodal diagnostic, V1 / V0 on tighter cells, and an isolated "
-                         "latency benchmark; writes JSON + Markdown")
+    ap.add_argument("--eval-suite", choices=["t1", "t2"], default=None,
+                    help="t1: pre-registered T1 readouts (H1-H4, S1-S3): V1, V0, IND, R0, V1_FP16, V1_FRESH on T1 "
+                         "(N=8, W1), V1 / V0 / IND on the N=2 antipodal diagnostic, V1 / V0 on tighter cells, and an "
+                         "isolated latency benchmark; t2 (with --task t2): Table 6, V1 / V0 / IND / V1_FP16 / EXP at "
+                         "occlusion none / moderate / severe; both write JSON + Markdown")
     ap.add_argument("--workers", type=int, default=0,
                     help="suite worker processes (0: auto, min(6, CPUs - 1) on a GPU host, CPUs otherwise)")
     ap.add_argument("--episodes-r0", type=int, default=None, help="suite: R0 episodes (default max(4, episodes / 4))")
@@ -1413,7 +1662,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stall-window", type=float, default=None,
                     help="end an episode as a stall after this many seconds without net progress "
                          "(default 10 in the suite, off otherwise; 0 = off)")
-    ap.add_argument("--eval-out", default=None, help="directory of the suite report (default <checkpoint dir>/eval_t1)")
+    ap.add_argument("--eval-out", default=None,
+                    help="directory of the suite report (default <checkpoint dir>/eval_t1 or eval_t2)")
     ap.add_argument("--diag-wind", choices=["W0", "W1", "W2"], default="W0", help="wind of the N=2 diagnostic")
     ap.add_argument("--with-expert", action="store_true", help="add the privileged expert as a reference row")
     ap.add_argument("--z-jitter", type=float, default=0.5, help="start-altitude jitter [m]")
@@ -1424,7 +1674,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--packet-loss", type=float, default=0.0, help="safety-broadcast loss probability")
     ap.add_argument("--angle-jitter", type=float, default=0.0, help="start-angle jitter [deg] (0 = symmetric)")
     ap.add_argument("--t-max", type=float, default=60.0)
-    ap.add_argument("--episodes", type=int, default=None, help="episodes (default 1; 5 per cell for --eval-suite)")
+    ap.add_argument("--episodes", type=int, default=None,
+                    help="episodes (default 1; per main cell and variant: 20 for --eval-suite t1, 12 for t2)")
     ap.add_argument("--seed", type=int, default=0)
     return ap
 
@@ -1438,6 +1689,13 @@ def main(argv: Optional[List[str]] = None) -> List[dict]:
         ap.error("--policy learned needs --checkpoint")
     if args.stage_a is None:
         args.stage_a = args.policy == "learned"
+    if args.eval_suite == "t2":
+        if not args.checkpoint or args.task != "t2":
+            ap.error("--eval-suite t2 needs --checkpoint and --task t2")
+        args.episodes = args.episodes or 12
+        print(f"CMA-VPA trained-network evaluation suite T2 (Table 6): {args.episodes} episodes per occlusion level "
+              f"and variant, checkpoint {args.checkpoint}")
+        return eval_suite_t2(args)
     if args.eval_suite:
         if not args.checkpoint or args.task != "t1":
             ap.error("--eval-suite t1 needs --checkpoint and --task t1")

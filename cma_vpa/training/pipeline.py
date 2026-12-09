@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 SLING AI Inc.
-"""End-to-end Task-T1 training on one GPU: expert collection and Stages 1-5 (Section 4.8).
+"""End-to-end training on one GPU: expert collection and Stages 1-5 (Section 4.8), for Task T1 and Task T2.
 
-``run_t1_training.py`` drives this module. One run directory holds everything::
+``run_t1_training.py`` (antipodal crossing) and ``run_t2_training.py``
+(dual-arm assembly, :mod:`cma_vpa.training.t2_task`) drive this module; the
+stages are shared and the task-specific pieces (profiles, expert collection,
+shard format, parameter budget, DAgger rollouts) come from a :class:`TaskSpec`.
+One run directory holds everything::
 
     <out>/config.json            resolved profile, device, precision, software versions
     <out>/metrics.jsonl          one JSON object per log event (stage, step, losses, diagnostics)
@@ -56,15 +60,16 @@ import warnings
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 
-from ..envs import (AntipodalCrossing, CrossingConfig, CrossingRunner, ExpertChunkPolicy, ModeMaster,
-                    proprio_scale)
-from ..models import TABLE3_BUDGET, CloneConfig, EMATarget, MasterConfig, SiameseViTEncoder, latent_scale, momentum_schedule
+from ..envs import (PROPRIO_STD_FLOOR, AntipodalCrossing, CrossingConfig, CrossingRunner, ExpertChunkPolicy,
+                    ModeMaster, proprio_scale)
+from ..models import (TABLE3_BUDGET, TABLE3_T2_TOTAL, CloneConfig, EMATarget, MasterConfig, SiameseViTEncoder,
+                      analytic_budget, latent_scale, momentum_schedule)
 from ..safety import native_qp
 from ..safety.executor import ExecutorConfig
 from .common import build_clone, build_master, freeze, load_checkpoint, pick_device, save_checkpoint, trainable
@@ -75,7 +80,8 @@ from .stage3_master import master_inputs
 from .stage4_policy import PolicyTrainer
 from .stage5_dagger import rollout
 
-__all__ = ["TABLE3_TOTAL", "BUNDLE_FORMAT", "Profile", "PROFILES", "Precision", "MetricLog", "Run",
+__all__ = ["TABLE3_TOTAL", "BUNDLE_FORMAT", "Profile", "PROFILES", "Precision", "MetricLog", "Run", "TaskSpec",
+           "task_spec", "TASKS", "check_budget",
            "check_stage1_batch", "check_table3", "assert_frozen", "covariance_spectrum", "collect_grid",
            "collect_expert", "stage1_representation", "build_latent_cache", "stage2_bus", "stage3_master",
            "stage4_policy", "stage5_dagger", "write_bundle", "load_bundle", "run_pipeline", "build_parser", "main"]
@@ -268,6 +274,7 @@ class Run:
     resume: bool = False
     workers: int = 1
     backend: Optional[str] = None            # Stage-A projection backend for the rollouts
+    task: str = "t1"                         # "t1" (antipodal crossing) or "t2" (dual-arm assembly)
 
     def __post_init__(self):
         self.g = torch.Generator().manual_seed(self.seed)
@@ -290,8 +297,12 @@ class Run:
         random.seed(k + 2)
         np.random.seed((k + 3) % (2 ** 32))
 
+    @property
+    def spec(self) -> "TaskSpec":
+        return task_spec(self.task)
+
     def clone_config(self) -> CloneConfig:
-        return CloneConfig.tiny() if self.P.tiny else CloneConfig()
+        return self.spec.clone_config(self.P.tiny)
 
     def finish(self, stage: str, **info) -> dict:
         self.summary[stage] = info
@@ -348,6 +359,29 @@ def check_table3(clone, tiny: bool = False) -> Dict[str, int]:
         if total != TABLE3_TOTAL:
             raise RuntimeError(f"Table 3 violated: {total:,} parameters, expected {TABLE3_TOTAL:,}")
     budget["table3_total"] = sum(budget[k] for k in TABLE3_BUDGET)
+    return budget
+
+
+def check_budget(clone, task: str = "t1", tiny: bool = False) -> Dict[str, int]:
+    """Parameter budget of the clone of ``task``.
+
+    T1: :func:`check_table3` (every module and the total equal Table 3 exactly).
+    T2: every module equals the closed form of :func:`cma_vpa.models.analytic_budget`
+    for :meth:`CloneConfig.arm` (8 input channels, ``d_a = 7``) and the total is
+    19,071,949 (the closed form is checked for tiny configurations too).
+    """
+    if task == "t1":
+        return check_table3(clone, tiny)
+    budget = clone.parameter_budget()
+    closed = analytic_budget(clone.cfg)
+    for k in TABLE3_BUDGET:
+        if budget[k] != closed[k]:
+            raise RuntimeError(f"parameter budget violated: {k} has {budget[k]:,} parameters, the closed form of "
+                               f"the configuration gives {closed[k]:,}")
+    total = sum(budget[k] for k in TABLE3_BUDGET)
+    if not tiny and total != TABLE3_T2_TOTAL:
+        raise RuntimeError(f"parameter budget violated: {total:,} parameters, expected {TABLE3_T2_TOTAL:,} for T2")
+    budget["table3_total"] = total
     return budget
 
 
@@ -513,13 +547,15 @@ class CollectProgress:
                            agent_decisions=self.rows, workers=self.workers)
 
 
-def run_collection_jobs(run: Run, jobs: Sequence[dict], every_s: float = 60.0) -> List[dict]:
-    """Run :func:`_collect_one` on ``jobs``, in job order, in ``run.workers`` spawned processes (or here).
+def run_collection_jobs(run: Run, jobs: Sequence[dict], every_s: float = 60.0,
+                        fn: Optional[Callable[[dict], dict]] = None) -> List[dict]:
+    """Run ``fn`` (default :func:`_collect_one`) on ``jobs``, in job order, in ``run.workers`` spawned processes (or here).
 
     A job that raises stops the collection with its exception, and a worker
     that dies stops it with ``BrokenProcessPool``; neither leaves the run
     waiting. Results come back in job order whatever the order of completion.
     """
+    fn = _collect_one if fn is None else fn
     n = len(jobs)
     workers = min(run.workers, n)
     results: List[Optional[dict]] = [None] * n
@@ -528,14 +564,14 @@ def run_collection_jobs(run: Run, jobs: Sequence[dict], every_s: float = 60.0) -
                 (f"{workers} worker processes" if workers > 1 else "the main process"))
     if workers <= 1:
         for i, job in enumerate(jobs):
-            results[i] = _collect_one(job)
+            results[i] = fn(job)
             prog.add(results[i]["meta"])
             prog.maybe_log()
         return results
     ex = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"),
                              initializer=_collect_worker_init)
     try:
-        pending = {ex.submit(_collect_one, job): i for i, job in enumerate(jobs)}
+        pending = {ex.submit(fn, job): i for i, job in enumerate(jobs)}
         while pending:
             finished, _ = wait(pending, timeout=prog.timeout(), return_when=FIRST_COMPLETED)
             for fut in finished:
@@ -588,7 +624,7 @@ def stage1_representation(run: Run, data: T1Data) -> dict:
     cfg = run.clone_config()
     lemma1 = check_stage1_batch(P.s1_batch, cfg.latent_dim, P.allow_small_batch)
     clone = build_clone(cfg, device=dev)
-    budget = check_table3(clone, P.tiny)
+    budget = check_budget(clone, run.task, P.tiny)
     params = trainable(clone.encoder, clone.predictor, clone.prim_emb)
     opt = torch.optim.AdamW(params, lr=P.s1_lr, weight_decay=P.weight_decay)
     ema = EMATarget(clone.encoder)
@@ -648,7 +684,7 @@ def stage1_representation(run: Run, data: T1Data) -> dict:
         S = data.proprio(rows)
         gamma = latent_scale(Z, P.eps_v)
         mu_z, mu_s = Z.double().mean(0).float(), S.double().mean(0).float()
-        sd_s = proprio_scale(S)                    # floored: channels the expert barely excites are not amplified
+        sd_s = proprio_scale(S, run.spec.proprio_floor)   # floored: channels the expert barely excites are not amplified
         spec = covariance_spectrum(Z, P.gamma_v, P.eps_v)
     clone.calibrate(gamma, mu_z, mu_s, sd_s)
     calib = {"gamma_star": gamma, "mu_z": mu_z.cpu(), "mu_s": mu_s.cpu(), "sd_s": sd_s.cpu()}
@@ -924,7 +960,7 @@ def stage4_policy(run: Run, data: T1Data) -> dict:
     P, dev, g = run.P, run.device, run.g
     ck, cfg, clone = _load_stage(run, "stage3")
     master = _load_master(run, ck, cfg)
-    budget = check_table3(clone, P.tiny)
+    budget = check_budget(clone, run.task, P.tiny)
     frozen = _policy_frozen_set(clone, master)
     frozen_before = fingerprint(*frozen)
     tr = PolicyTrainer(clone, master, _Args(P.s4_lr, P.weight_decay, P.grad_clip, P.lambda_h, P.plan_dropout), dev, g,
@@ -966,6 +1002,27 @@ def stage4_policy(run: Run, data: T1Data) -> dict:
 # ---------------------------------------------------------------------------
 # Stage 5: DAgger
 # ---------------------------------------------------------------------------
+def t1_rollouts(run: Run, clone, master, k: int, beta: float, rng: random.Random) -> Tuple[list, List[dict]]:
+    """The ``s5_rollouts`` T1 team rollouts of DAgger iteration ``k`` (one per grid cell, cycled)."""
+    P = run.P
+    cells = list(P.cells) if P.cells is not None else [(N, w, u) for N in P.agents for w in P.winds for u in (0, 1)]
+    stats, eps = [], []
+    for r in range(P.s5_rollouts):
+        N, wind, _ = cells[(k * P.s5_rollouts + r) % len(cells)]
+        ep, res = rollout(clone, master, n_agents=N, wind=wind, seed=run.seed * 100_003 + 7_000 + k * 101 + r,
+                          beta=beta, T_max=P.rollout_t_max, f_dec=P.f_dec,
+                          text=INSTRUCTIONS[rng.randrange(len(INSTRUCTIONS))], stage_a=P.stage_a,
+                          backend=run.backend, angle_jitter_deg=P.angle_jitter[r % len(P.angle_jitter)],
+                          v_h=P.v_h)
+        stats.append({"n_agents": N, "wind": wind, "success": bool(res.success), "d_min": float(res.d_min),
+                      "collisions": int(res.collisions), "fallbacks": int(res.fallback_events),
+                      "interventions": int(res.interventions), "ticks": int(res.ticks),
+                      "stage_a": res.stage_a, "decide_ms": res.timing})
+        if ep is not None:
+            eps.append(ep)
+    return eps, stats
+
+
 def stage5_dagger(run: Run, data: T1Data) -> dict:
     """Dataset aggregation with privileged relabelling (Section 4.8 (v)).
 
@@ -983,7 +1040,7 @@ def stage5_dagger(run: Run, data: T1Data) -> dict:
     frozen_before = fingerprint(*frozen)
     tr = PolicyTrainer(clone, master, _Args(P.s5_lr, P.weight_decay, P.grad_clip, P.lambda_h, P.plan_dropout), dev, g,
                        precision=run.prec)
-    cells = list(P.cells) if P.cells is not None else [(N, w, u) for N in P.agents for w in P.winds for u in (0, 1)]
+    spec = run.spec
     rng = random.Random(run.seed + 5)
     log: List[dict] = []
     k0 = 0
@@ -993,10 +1050,10 @@ def stage5_dagger(run: Run, data: T1Data) -> dict:
         clone.load_state_dict(st["clone"])
         tr.opt.load_state_dict(st["opt"])
         tr.history, log, k0 = st["history"], st["log"], st["iter"]
-        for name in sorted(n for n in list_shards(str(run.data_dir)) if n.startswith("dagger_")):
+        for name in sorted(n for n in spec.list_shards(str(run.data_dir)) if n.startswith("dagger_")):
             if name not in data.shard_names and int(name.split("_")[1]) < k0:
                 rb, ab = data.n_rows, data.n_agents
-                fresh = T1Data.from_directory(str(run.data_dir), names=[name])
+                fresh = spec.data_cls.from_directory(str(run.data_dir), names=[name])
                 data.add_episodes(fresh.to_episodes(), name)
                 extend_latent_cache(run, data, clone, rb, ab)
         run.log.say("stage5", f"resuming at iteration {k0}")
@@ -1004,24 +1061,11 @@ def stage5_dagger(run: Run, data: T1Data) -> dict:
     for k in range(k0, P.s5_iters):
         beta = P.beta0 * P.beta_decay ** k
         freeze(clone, master)
-        stats, eps = [], []
-        for r in range(P.s5_rollouts):
-            N, wind, _ = cells[(k * P.s5_rollouts + r) % len(cells)]
-            ep, res = rollout(clone, master, n_agents=N, wind=wind, seed=run.seed * 100_003 + 7_000 + k * 101 + r,
-                              beta=beta, T_max=P.rollout_t_max, f_dec=P.f_dec,
-                              text=INSTRUCTIONS[rng.randrange(len(INSTRUCTIONS))], stage_a=P.stage_a,
-                              backend=run.backend, angle_jitter_deg=P.angle_jitter[r % len(P.angle_jitter)],
-                              v_h=P.v_h)
-            stats.append({"n_agents": N, "wind": wind, "success": bool(res.success), "d_min": float(res.d_min),
-                          "collisions": int(res.collisions), "fallbacks": int(res.fallback_events),
-                          "interventions": int(res.interventions), "ticks": int(res.ticks),
-                          "stage_a": res.stage_a, "decide_ms": res.timing})
-            if ep is not None:
-                eps.append(ep)
+        eps, stats = spec.rollouts(run, clone, master, k, beta, rng)
         rows_before, agents_before = data.n_rows, data.n_agents
         if eps:
             name = f"dagger_{k:02d}"
-            write_shard(str(run.data_dir), name, eps, meta={"iteration": k, "beta": beta, "rollouts": stats})
+            spec.write_shard(str(run.data_dir), name, eps, meta={"iteration": k, "beta": beta, "rollouts": stats})
             data.add_episodes(eps, name)
             extend_latent_cache(run, data, clone, rows_before, agents_before)
         tr.enable()
@@ -1036,15 +1080,15 @@ def stage5_dagger(run: Run, data: T1Data) -> dict:
             tr.step(data.team_batch(e, t, cfg))
         loss_after = tr.evaluate(probe, seed=run.seed + k)
         it = tr.history[n_hist:]
-        sa = [s["stage_a"] for s in stats if s["stage_a"]]
+        sa = [s_["stage_a"] for s_ in stats if s_.get("stage_a")]
         rec = {"iter": k, "beta": beta, "episodes": data.n_episodes, "rows": data.n_rows,
                "success": sum(s["success"] for s in stats), "rollouts": len(stats),
                "collisions": sum(s["collisions"] for s in stats), "d_min": min(s["d_min"] for s in stats),
                "fallbacks": sum(s["fallbacks"] for s in stats),
                "stage_b_interventions": sum(s["interventions"] for s in stats),
                "stage_a_backend": sa[0]["backend"] if sa else None,
-               "stage_a_unguided": sum(s["unguided"] for s in sa),
-               "stage_a_native_fallbacks": sum(s["native_fallbacks"] for s in sa),
+               "stage_a_unguided": sum(s_["unguided"] for s_ in sa),
+               "stage_a_native_fallbacks": sum(s_["native_fallbacks"] for s_ in sa),
                "loss": sum(h["loss"] for h in it) / max(1, len(it)), "loss_before": loss_before,
                "loss_after": loss_after, "detail": stats}
         log.append(rec)
@@ -1089,12 +1133,12 @@ def write_bundle(run: Run, stage: str = "stage5") -> dict:
     ck = load_checkpoint(str(run.ckpt(stage)), torch.device("cpu"))
     cfg = CloneConfig(**ck["config"])
     clone = build_clone(cfg, ck["clone"])
-    budget = check_table3(clone, run.P.tiny)
+    budget = check_budget(clone, run.task, run.P.tiny)
     calib = {"gamma_star": float(clone.gamma_star), "mu_z": clone.mu_z.clone(), "mu_s": clone.mu_s.clone(),
              "sd_s": clone.sd_s.clone()}
     if abs(calib["gamma_star"] - float(ck["calib"]["gamma_star"])) > 1e-6 * max(1.0, calib["gamma_star"]):
         raise RuntimeError("gamma_bar* changed after Stage 1")
-    bundle = {"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION, "task": "t1", "stage": int(ck["stage"]),
+    bundle = {"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION, "task": run.task, "stage": int(ck["stage"]),
               "config": ck["config"], "clone": ck["clone"], "master": ck["master"],
               "master_config": ck["master_config"], "calib": calib, "budget": budget,
               "bus_metrics": ck.get("bus_metrics"), "profile": asdict(run.P), "summary": run.summary,
@@ -1127,13 +1171,67 @@ def load_bundle(path: str, device: Optional[torch.device] = None):
     clone = build_clone(cfg, ck["clone"], dev).eval()
     master = build_master(cfg, ck["master"], MasterConfig(**ck["master_config"]), device=dev).eval()
     tiny = cfg.latent_dim != CloneConfig().latent_dim or cfg.vit_width != CloneConfig().vit_width
-    budget = check_table3(clone, tiny)
+    task = ck.get("task") or ("t2" if cfg.action_dim == 7 else "t1")
+    budget = check_budget(clone, task, tiny)
     if not float(clone.gamma_star) > 0:
         raise ValueError(f"{path}: gamma_bar* is not set")
-    meta = {"stage": ck.get("stage"), "config": cfg, "budget": budget, "tiny": tiny,
+    meta = {"stage": ck.get("stage"), "task": task, "config": cfg, "budget": budget, "tiny": tiny,
             "calib": {"gamma_star": float(clone.gamma_star)}, "profile": ck.get("profile"),
             "provenance": ck.get("provenance"), "summary": ck.get("summary"), "path": path}
     return clone, master, meta
+
+
+# ---------------------------------------------------------------------------
+# tasks
+# ---------------------------------------------------------------------------
+@dataclass
+class TaskSpec:
+    """What differs between tasks; the stages themselves are shared."""
+
+    name: str
+    title: str
+    profile_cls: type
+    profiles: Dict[str, Profile]
+    data_cls: type
+    list_shards: Callable[[str], List[str]]
+    write_shard: Callable
+    proprio_floor: Sequence[float]
+    clone_config: Callable[[bool], CloneConfig]
+    collect: Callable[["Run", int], dict]
+    rollouts: Callable
+    skip_fields: Tuple[str, ...] = ()        # profile fields this task does not use (hidden from the CLI)
+    entry: str = "run_t1_training.py"
+    eval_command: str = "python run_sitl_demo.py --checkpoint {bundle} --eval-suite t1"
+
+
+def _t1_spec() -> TaskSpec:
+    return TaskSpec(name="t1", title="Task T1 (multi-UAV antipodal crossing)", profile_cls=Profile,
+                    profiles=PROFILES, data_cls=T1Data, list_shards=list_shards, write_shard=write_shard,
+                    proprio_floor=PROPRIO_STD_FLOOR, clone_config=lambda tiny: CloneConfig.tiny() if tiny else CloneConfig(),
+                    collect=collect_expert, rollouts=t1_rollouts)
+
+
+def _t2_spec() -> TaskSpec:
+    from .t2_data import T2Data, list_t2_shards, write_t2_shard
+    from .t2_task import (T1_ONLY_FIELDS, T2_PROFILES, T2_PROPRIO_STD_FLOOR, T2Profile, collect_expert_t2,
+                          t2_clone_config, t2_rollouts)
+    return TaskSpec(name="t2", title="Task T2 (collaborative dual-arm assembly)", profile_cls=T2Profile,
+                    profiles=T2_PROFILES, data_cls=T2Data, list_shards=list_t2_shards, write_shard=write_t2_shard,
+                    proprio_floor=T2_PROPRIO_STD_FLOOR, clone_config=t2_clone_config, collect=collect_expert_t2,
+                    rollouts=t2_rollouts, skip_fields=T1_ONLY_FIELDS, entry="run_t2_training.py",
+                    eval_command="python run_sitl_demo.py --task t2 --checkpoint {bundle} --eval-suite t2")
+
+
+TASKS: Dict[str, Callable[[], TaskSpec]] = {"t1": _t1_spec, "t2": _t2_spec}
+_SPECS: Dict[str, TaskSpec] = {}
+
+
+def task_spec(name: str) -> TaskSpec:
+    if name not in TASKS:
+        raise ValueError(f"unknown task {name!r}; choose from {sorted(TASKS)}")
+    if name not in _SPECS:
+        _SPECS[name] = TASKS[name]()
+    return _SPECS[name]
 
 
 # ---------------------------------------------------------------------------
@@ -1141,7 +1239,8 @@ def load_bundle(path: str, device: Optional[torch.device] = None):
 # ---------------------------------------------------------------------------
 def run_pipeline(P: Profile, out: str, *, data_dir: Optional[str] = None, device: str = "auto", seed: int = 0,
                  resume: bool = False, workers: int = 1, stages: Optional[Sequence[str]] = None,
-                 backend: Optional[str] = None, echo: bool = True, deterministic: bool = False) -> Dict[str, dict]:
+                 backend: Optional[str] = None, echo: bool = True, deterministic: bool = False,
+                 task: str = "t1") -> Dict[str, dict]:
     """Collection, Stages 1-5 and the bundle, in order, with stage-level checkpoints; returns the summary.
 
     Every stage is seeded from ``(seed, stage)``. Multi-threaded and CUDA
@@ -1163,7 +1262,8 @@ def run_pipeline(P: Profile, out: str, *, data_dir: Optional[str] = None, device
     np.random.seed(seed % (2 ** 32))
     log = MetricLog(out_p / "metrics.jsonl", echo=echo)
     run = Run(P=P, out=out_p, data_dir=Path(data_dir) if data_dir else out_p / "data", device=dev, prec=prec,
-              log=log, seed=seed, resume=resume, workers=workers, backend=backend)
+              log=log, seed=seed, resume=resume, workers=workers, backend=backend, task=task)
+    spec = run.spec
     summary_path = out_p / "summary.json"
     if resume and summary_path.exists():
         run.summary = json.loads(summary_path.read_text())
@@ -1172,13 +1272,13 @@ def run_pipeline(P: Profile, out: str, *, data_dir: Optional[str] = None, device
         if s not in STAGES:
             raise ValueError(f"unknown stage {s!r}; choose from {STAGES}")
     nq = native_qp.status()
-    config = {"profile": asdict(P), "out": str(out_p), "data_dir": str(run.data_dir), "seed": seed,
+    config = {"task": task, "profile": asdict(P), "out": str(out_p), "data_dir": str(run.data_dir), "seed": seed,
               "precision": prec.describe(), "deterministic": bool(deterministic), "stages": todo,
               "torch": torch.__version__,
               "cuda": torch.cuda.get_device_name(0) if dev.type == "cuda" else None,
               "native_stage_a": {"available": nq.available, "reason": nq.reason}, "git_commit": _git_commit()}
     (out_p / "config.json").write_text(json.dumps(config, indent=1, default=_jsonable))
-    log.say("run", f"profile {P.name}, device {dev}, autocast {prec.amp}, TF32 {prec.tf32}, native Stage A "
+    log.say("run", f"task {task}, profile {P.name}, device {dev}, autocast {prec.amp}, TF32 {prec.tf32}, native Stage A "
                    f"{'on' if nq.available else 'off (' + nq.reason + ')'}; output {out_p}")
     cfg = run.clone_config()
     t0 = time.time()
@@ -1188,8 +1288,10 @@ def run_pipeline(P: Profile, out: str, *, data_dir: Optional[str] = None, device
 
     if "collect" in todo:
         run.reseed("collect")
-        collect_expert(run, cfg.horizon)
-    data = T1Data.from_directory(str(run.data_dir), dev, cfg.text_dim, names=["expert"])
+        spec.collect(run, cfg.horizon)
+    data = spec.data_cls.from_directory(str(run.data_dir), dev, cfg.text_dim, names=["expert"])
+    if hasattr(data, "render_chunk"):
+        data.render_chunk = int(getattr(P, "render_chunk", data.render_chunk))
     log.say("data", f"{data.n_episodes} episodes, {data.n_rows:,} agent-decisions, {data.nbytes / 2 ** 20:.1f} MB "
                     f"resident on {dev}")
     if "stage1" in todo and not done("stage1"):
@@ -1232,14 +1334,17 @@ def _field_type(f):
     return None
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(task: str = "t1") -> argparse.ArgumentParser:
+    spec = task_spec(task)
     ap = argparse.ArgumentParser(
-        description="CMA-VPA Task T1: expert collection and Stages 1-5 (Section 4.8) with checkpoints and JSON metrics",
+        description=f"CMA-VPA {spec.title}: expert collection and Stages 1-5 (Section 4.8) with checkpoints and "
+                    f"JSON metrics",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("--profile", choices=sorted(PROFILES), default="smoke",
+    ap.add_argument("--profile", choices=sorted(spec.profiles), default="smoke",
                     help="smoke: tiny networks, minutes on a CPU; ncp-l4: full networks for one NVIDIA L4")
-    ap.add_argument("--out", default="runs/t1", help="run directory (checkpoints, metrics, bundle)")
-    ap.add_argument("--data-dir", default=None, help="shard directory (default <out>/data; e.g. /dev/shm/cma_vpa_t1)")
+    ap.add_argument("--out", default=f"runs/{task}", help="run directory (checkpoints, metrics, bundle)")
+    ap.add_argument("--data-dir", default=None,
+                    help=f"shard directory (default <out>/data; e.g. /dev/shm/cma_vpa_{task})")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true", help="skip finished stages and continue unfinished ones")
@@ -1252,39 +1357,48 @@ def build_parser() -> argparse.ArgumentParser:
                     help="PyTorch deterministic algorithms: identical checkpoints for the same seed on one machine")
     ap.add_argument("--quiet", action="store_true")
     grp = ap.add_argument_group("profile overrides (default: the value of the chosen profile)")
-    for f in fields(Profile):
+    for f in fields(spec.profile_cls):
         t = _field_type(f)
-        if f.name in ("name",) or t is None:
+        if f.name in ("name",) or f.name in spec.skip_fields or t is None:
             continue
         flag = "--" + f.name.replace("_", "-")
         if t is bool:
             grp.add_argument(flag, default=None, action=argparse.BooleanOptionalAction)
         else:
             grp.add_argument(flag, type=t, default=None)
-    grp.add_argument("--agents", type=int, nargs="+", default=None, help="team sizes of the collection grid")
-    grp.add_argument("--winds", nargs="+", default=None, choices=["W0", "W1", "W2"])
+    if task == "t1":
+        grp.add_argument("--agents", type=int, nargs="+", default=None, help="team sizes of the collection grid")
+        grp.add_argument("--winds", nargs="+", default=None, choices=["W0", "W1", "W2"])
+    else:
+        grp.add_argument("--orders", nargs="+", default=None, choices=["red_first", "blue_first"],
+                         help="instructed assembly orders of the collection grid")
+        grp.add_argument("--occlusions", nargs="+", default=None, choices=["none", "moderate", "severe"],
+                         help="occlusion levels of the collection grid")
     return ap
 
 
-def profile_from_args(a: argparse.Namespace) -> Profile:
-    P = PROFILES[a.profile]
+def profile_from_args(a: argparse.Namespace, task: str = "t1") -> Profile:
+    spec = task_spec(task)
+    P = spec.profiles[a.profile]
     over = {}
-    for f in fields(Profile):
+    for f in fields(spec.profile_cls):
         v = getattr(a, f.name, None)
         if f.name != "name" and v is not None:
             over[f.name] = tuple(v) if isinstance(v, list) else v
     if "agents" in over or "winds" in over:
         over["cells"] = None                      # an explicit grid replaces the smoke cell list
+    if "orders" in over or "occlusions" in over:
+        over["t2_cells"] = None
     return replace(P, **over)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> Dict[str, dict]:
-    a = build_parser().parse_args(argv)
-    P = profile_from_args(a)
+def main(argv: Optional[Sequence[str]] = None, task: str = "t1") -> Dict[str, dict]:
+    a = build_parser(task).parse_args(argv)
+    P = profile_from_args(a, task)
     workers = a.collect_workers or min(8, os.cpu_count() or 1)
     summary = run_pipeline(P, a.out, data_dir=a.data_dir, device=a.device, seed=a.seed, resume=a.resume,
                            workers=workers, stages=a.stages, backend=a.stage_a_backend, echo=not a.quiet,
-                           deterministic=a.deterministic)
+                           deterministic=a.deterministic, task=task)
     if not a.quiet:
         print("\nstage     loss first -> last   fell")
         for s in ("stage1", "stage2", "stage3", "stage4", "stage5"):
@@ -1292,8 +1406,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, dict]:
             if tr_ and tr_.get("first") is not None:
                 print(f"{s:8s}  {tr_['first']:10.4f} -> {tr_['last']:10.4f}   {'yes' if tr_['decreased'] else 'NO'}")
         if "bundle" in summary:
-            print(f"\nbundle: {summary['bundle']['path']}\nevaluate: python run_sitl_demo.py --checkpoint "
-                  f"{summary['bundle']['path']} --eval-suite t1")
+            print(f"\nbundle: {summary['bundle']['path']}\nevaluate: "
+                  + task_spec(task).eval_command.format(bundle=summary["bundle"]["path"]))
     return summary
 
 

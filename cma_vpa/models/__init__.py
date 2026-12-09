@@ -9,6 +9,7 @@ from .predictor import EnsembleLinear, EnsemblePredictor, PredictorOutput, Uncer
 from .solver import CachedCrossAttention, FlowSolver, FlowVectorField, NoisePersistence, PlanKV, SinusoidalTime
 from .bridge import BridgeCache, PlanTokenDecoder
 from .master import MasterConfig, MasterOutput, MasterPlanner, SetLayer, handedness_of_mode
+from .budget import TABLE3_T1_TOTAL, TABLE3_T2_TOTAL, analytic_budget
 from .clone import TABLE3_BUDGET, BusProjection, ChunkSlots, CloneConfig, ClonePolicy, DecisionOutput
 
 __all__ = [
@@ -19,5 +20,5 @@ __all__ = [
     "CachedCrossAttention", "FlowSolver", "FlowVectorField", "NoisePersistence", "PlanKV", "SinusoidalTime",
     "BridgeCache", "PlanTokenDecoder",
     "MasterConfig", "MasterOutput", "MasterPlanner", "SetLayer", "handedness_of_mode",
-    "TABLE3_BUDGET", "BusProjection", "ChunkSlots", "CloneConfig", "ClonePolicy", "DecisionOutput",
+    "TABLE3_BUDGET", "TABLE3_T1_TOTAL", "TABLE3_T2_TOTAL", "analytic_budget", "BusProjection", "ChunkSlots", "CloneConfig", "ClonePolicy", "DecisionOutput",
 ]

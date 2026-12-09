@@ -532,6 +532,8 @@ class ArmExecutor:
         self.seq = torch.zeros(n_arms, dtype=torch.long, device=device)
         self.arm_ids = torch.arange(n_arms, device=device) if arm_ids is None else arm_ids
         self.last_gripper = torch.full((n_arms,), -1.0, dtype=dtype, device=device)
+        #: twist setpoint dispatched at the last tick (world frame); ``a_bar_t`` of the arm clones
+        self.last_twist = torch.zeros(n_arms, 6, dtype=dtype, device=device)
         self.events: List[Dict] = []
         self.tick_ms: List[float] = []
 
@@ -601,6 +603,7 @@ class ArmExecutor:
         rate = torch.where(braking.unsqueeze(-1), brk_rate, res.u)
         grip = torch.where(chunk_ok & ~braking, grip_nom, self.last_gripper)
         self.last_gripper = grip
+        self.last_twist = twist
         flags = torch.where(braking, 0x02, 0) | torch.where(braking & primary, 0x01, 0)
         self.flags = flags.to(torch.uint8)
         self.seq = self.seq + 1
@@ -626,7 +629,7 @@ class ArmExecutor:
         margin = torch.where(sh.heard, sh.rho - need, torch.full_like(sh.rho, math.inf))
         for i in new.nonzero(as_tuple=True)[0].tolist():
             mm = float(margin[i].min()) if margin.shape[-1] else math.inf
-            self.events.append({"arm": int(self.arm_ids[i]), "time": float(s_n), "cause": int(cause[i]),
+            self.events.append({"arm": int(self.arm_ids[i]), "index": int(i), "time": float(s_n), "cause": int(cause[i]),
                                 "envelope_margin": mm, "n_pairs": int(sh.heard[i].sum())})
 
     def broadcast(self, s_n: float, p: Tensor, R: Tensor, v: Tensor, w: Tensor) -> SphereBroadcast:

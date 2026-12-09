@@ -97,8 +97,8 @@ class PolicyTrainer:
                 u_M = mo.u_M[m]
                 z = inp["z"][m]
                 S = tb.S[m].clone()
-                S[:, 10] = inp["sigma_flat"].to(S.dtype)                    # sigma_bar slot of S_t
-                g_t = goal_feature(tb.rel_goal[m])
+                S[:, clone.cfg.sigma_slot] = inp["sigma_flat"].to(S.dtype)   # sigma_bar slot of S_t
+                g_t = goal_feature(tb.rel_goal[m], clone.cfg.goal_length_scale)
                 c_rep = c_tilde.unsqueeze(1).expand(-1, m.shape[1], -1)[m]
         if generator is not None:
             drop = torch.rand(u_M.shape[0], generator=generator, device=generator.device).to(self.dev) < a.plan_dropout

@@ -77,8 +77,9 @@ clone-VPA/
 │   │   ├── bridge.py            Plan tokens (Eq. 16) and the double-buffered K/V cache with null plan
 │   │   ├── solver.py            CFM vector field v_theta (width 256, depth 4, 2 KV-cached cross-attention layers)
 │   │   ├── master.py            Set-transformer J_Omega, Eq. (11) mode sampling, Eq. (12) plan ensemble
-│   │   └── clone.py             The K + 3 DECIDE chain with runtime depth audit, ONDOWNLINK, uplinks;
-│   │                            CloneConfig.arm() for d_a = 7
+│   │   ├── clone.py             The K + 3 DECIDE chain with runtime depth audit, ONDOWNLINK, uplinks;
+│   │   │                        CloneConfig.arm() for d_a = 7
+│   │   └── budget.py            Closed-form parameter counts: Table 3 (18,669,514) and the arm clone (19,071,949)
 │   ├── safety/
 │   │   ├── params.py            Table 4 defaults (R_link = 32 m)
 │   │   ├── hocbf.py             Braking-consistent HOCBF (Lemma 8, Eqs. 23-25)
@@ -91,8 +92,10 @@ clone-VPA/
 │   │   ├── native_build.py      Command line: build and benchmark the kernel
 │   │   ├── fallback.py          Jerk-optimal braking (Eq. 36), Prop. 9 envelope
 │   │   ├── executor.py          100 Hz TICK (Algorithm 1), radius admission, PX4 setpoints
-│   │   └── arm_barrier.py       Remark 1: collision-sphere kinematics, drift bound in e_a, twist-space
-│   │                            Stage B, twist braking and the 100 Hz arm executor
+│   │   ├── arm_barrier.py       Remark 1: collision-sphere kinematics, drift bound in e_a, twist-space
+│   │   │                        Stage B, twist braking and the 100 Hz arm executor
+│   │   └── arm_stage_a.py       Remark 1: twist-space Stage A for arm chunks (6H constrained channels, gripper
+│   │                            passes through), sphere-pair shares along the reference, Prop. 6 pins
 │   ├── evaluation/
 │   │   └── stats.py             Section 7.6 statistics: Clopper-Pearson and Wilson bounds, order-statistic
 │   │                            p99 bound, paired bootstrap
@@ -101,7 +104,10 @@ clone-VPA/
 │   │   ├── data.py              Expert-episode collection, storage, rendering, samplers
 │   │   ├── shards.py            Contiguous .npy state shards (RAM or memory-mapped), on-device rendering,
 │   │   │                        frozen-latent cache, team batches
-│   │   ├── pipeline.py          T1 orchestrator: collection, Stages 1-5, precision policy, invariants, bundle
+│   │   ├── pipeline.py          T1 / T2 orchestrator: collection, Stages 1-5, precision policy, invariants,
+│   │   │                        bundle; the task-specific parts come from a TaskSpec
+│   │   ├── t2_data.py           T2 state shards; views rendered on the device by the environment's own function
+│   │   ├── t2_task.py           T2 profiles, expert collection, batched DAgger rollouts, the arm budget
 │   │   ├── common.py            Devices, checkpoints, freezing, team batches
 │   │   ├── stage1_repr.py       Stage 1: JEPA representation, EMA target, frozen gamma_bar* and statistics
 │   │   ├── stage2_bus.py        Stage 2: P_bus (PCA init) and RVQ codebooks (k-means init)
@@ -115,13 +121,15 @@ clone-VPA/
 │       ├── antipodal_crossing.py  Task T1, its multi-rate closed-loop runner, the R0 reservation gate
 │       ├── dual_arm_sim.py      Panda kinematics (modified DH, Jacobian, DLS IK) and the twist-controlled
 │       │                        dual-arm simulator (100 Hz, zero-order hold)
-│       └── dual_arm_assembly.py Task T2 with a ManiSkill3-style API, expert, role-order master, runner,
-│                                pd_ee_delta_pose conversion
-├── tests/                       242 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
+│       └── dual_arm_assembly.py Task T2 with a ManiSkill3-style API, expert, role-order master, trained
+│                                master and clones (twist Stage A), runner, pd_ee_delta_pose conversion
+├── tests/                       260 tests (one opt-in torch.compile test, CMA_VPA_TEST_COMPILE=1)
 ├── run_sitl_demo.py             asyncio master / clone / executor loops on a virtual clock (T1 and T2);
-│                                trained-network evaluation with --checkpoint and --eval-suite t1
+│                                trained-network evaluation with --checkpoint and --eval-suite t1 | t2
 ├── run_t1_training.py           one-command T1 training: expert collection and Stages 1-5 (smoke, ncp-l4)
-├── scripts/setup_and_run_ncp_l4.sh  exact commands for an NCP Ubuntu server with one NVIDIA L4
+├── run_t2_training.py           one-command T2 training (dual-arm assembly), same pipeline and profiles
+├── scripts/setup_and_run_ncp_l4.sh  exact commands for an NCP Ubuntu server with one NVIDIA L4 (T1)
+├── scripts/setup_and_run_t2_ncp_l4.sh  the same for T2 (sessions cma-vpa-t2 / cma-vpa-t2-eval)
 ├── scripts/lib_tmux_jobs.sh     tmux jobs of the launchers: record the exit code, then close the session
 ├── push_to_github.sh            one-shot publishing script (see "Releasing to GitHub")
 ├── .github/workflows/tests.yml  CI: CPU PyTorch on Python 3.10 and 3.12, with and without the native kernel
@@ -133,7 +141,7 @@ clone-VPA/
 ## Quick start
 
 ```bash
-python -m pytest                          # 242 tests (241 run, 1 opt-in), about 3 minutes on a 2-core CPU
+python -m pytest                          # 260 tests (259 run, 1 opt-in), about 5 minutes on a 2-core CPU
 
 # Task T1: antipodal crossing
 python run_sitl_demo.py                                   # N_a = 8, wind W1, master joint mode
@@ -243,6 +251,51 @@ starting point that has not been run on an L4 yet (see Status).
   `metrics.jsonl` (one JSON object per log event), `summary.json`, `config.json` and `bundle.pt`.
   `--resume` skips finished stages and continues an interrupted one.
 
+#### One command for Task T2
+
+`run_t2_training.py` runs the same pipeline on the dual-arm assembly task. Only the task-specific parts
+differ (`training/t2_task.py`, `training/t2_data.py`). `scripts/setup_and_run_t2_ncp_l4.sh` gives the
+commands for the same L4 server. Its `tmux` sessions are `cma-vpa-t2` and `cma-vpa-t2-eval`, and they close
+themselves like those of T1.
+
+```bash
+bash scripts/setup_and_run_t2_ncp_l4.sh eval-t1      # first: re-run eval_t1 on the T1 bundle (fills Table 7)
+python run_t2_training.py --profile smoke  --out runs/t2_smoke
+python run_t2_training.py --profile ncp-l4 --out runs/t2 --data-dir /dev/shm/cma_vpa_t2 --resume
+python run_sitl_demo.py --task t2 --checkpoint runs/t2/bundle.pt --eval-suite t2 --episodes 12
+```
+
+| | `smoke` | `ncp-l4` |
+|---|---|---|
+| Networks | tiny arm clone (8 channels, d_a = 7) | `CloneConfig.arm()`: 19,071,949 parameters, checked against the closed form |
+| Expert episodes | 4 | 144 = 24 × {red_first, blue_first} × {none, moderate, severe} |
+| Stage 1 | 120 steps, B = 64 | 12,000 steps, B = 512 ≥ d + 1 = 257 (1,024 rendered 8-channel views per step) |
+| Stages 2 / 3 / 4 | 120 / 120 / 200 steps | 4,000 / 8,000 / 30,000 steps; 512 / 256 teams of two arms per step |
+| Stage 5 | 1 iteration, 2 envs | 4 iterations × 12 envs in one batched runner, 2,000 steps each |
+
+* **Task structure.** The instruction alone decides which arm inserts first. The global mode is the
+  instructed order and the local modes are leader and follower, so the master has to select the joint
+  mode from `c_text`. The grid is balanced over both orders and the three occlusion levels.
+* **Data.** Shards hold states only: S_t, the goal offset, the dispatched twist a̅_t, expert chunks,
+  primitives, TCP poses, the end-effector sphere centres, proximal link points, parts and occluders. The
+  wrist and third-person RGB-D views of an arm are rendered on the training device by
+  `envs.render_arm_views`, the function the environment renders with, so a stored state renders exactly as
+  the live one did (tested bit for bit). The milestone of an arm is the start scene with both parts in their
+  slots in the instructed order.
+* **Shared invariants.** The same invariants as T1 hold: BF16 autocast with TF32 for the networks, FP32 /
+  FP64 islands, B ≥ d + 1, freezing order with fingerprints, the latent cache for Stages 2 to 4, no future
+  in Stage-4 batches, 0.1 plan dropout, and no barrier term in any loss. The parameter budget is checked
+  per module against `models.analytic_budget`. Each Table 3 module is counted in closed form from the
+  configuration: T1 must equal 18,669,514 exactly and the arm clone 19,071,949.
+* **DAgger.** Every iteration rolls 12 envs (two per cell) out in one batched `AssemblyRunner`. The trained
+  master (`LearnedAssemblyMaster`) runs on the quantized uplinks. The clones decide with twist-space
+  Stage A in the native kernel, and the arm executor applies Stage B and the braking fallback. Each arm
+  executes the expert chunk with probability β_k. The expert follows the roles of the master's downlink
+  tokens and relabels every visited state.
+
+The `ncp-l4` counts are a starting point: neither the T2 run nor its wall time has been measured on an L4
+(see Status).
+
 #### Trained-network evaluation
 
 With `--checkpoint`, `run_sitl_demo.py` replaces the privileged expert by the trained master and clones,
@@ -299,6 +352,32 @@ their goals in 10 s ends as a stall instead of running to T_max = 60 s (`--stall
 23 episodes take about 2 minutes; on the L4 server (8 vCPUs, 7 workers) we expect 5 to 6 minutes, which has
 not been measured yet. `--episodes-r0`, `--episodes-diag`, `--episodes-tight` and `--bench-episodes`
 (0 skips the benchmark) set the other counts.
+
+##### Task T2 (Table 6)
+
+`--task t2 --eval-suite t2` runs the variants below at each occlusion level, `none`, `moderate` and
+`severe`, with `--episodes` episodes each (default 12). The instructed order alternates between red_first
+and blue_first by seed, so every variant runs the same episodes.
+
+| Variant | Setting |
+|---|---|
+| V1 | trained master and arm clones, K = 2, twist-space Stage A (ν = 0.5, 1) and Stage B, sampled joint mode |
+| V0 | ν_k = 0: Stage B only |
+| IND | every arm draws its own role token and receives the null plan (Proposition 7) |
+| V1_FP16 | V1 with the plan vector unquantized (FP16, out of band); the role token stays in the 36-byte downlink |
+| EXP | privileged expert with the rule master's role tokens (reference) |
+
+The report (`eval_t2.md`, `eval_t2.json`) gives, per occlusion level and variant:
+
+* SR (both parts placed in the instructed order within 40 s) with its Wilson interval;
+* CR (any arm-arm contact) with its Clopper–Pearson bound, and the wrong-order rate;
+* assembly time, and T_dec p50 / p99 (network, P_t construction and Stage-A projections for both arms of a
+  team, measured inside the suite);
+* Stage-B intervention at the spheres: mean and p95 over non-braking arm-ticks, median over active ones;
+* the fractions of infeasible and fallback ticks, fallback onsets and the bus payloads;
+* the drop in SR from no occlusion to severe occlusion, in percentage points, for each variant.
+
+The suite exits with status 1 if a bus message exceeds 35 / 36 bytes.
 
 #### Stage scripts
 
@@ -368,6 +447,23 @@ Adapting `training/data.py` to these records is the remaining step for a trained
 | ManiSkill3-style API | Spaces, `state_dict` / `state` / `rgbd` observations, action normalization, `pd_ee_delta_pose` conversion | Shapes and round trips exact |
 | Joint mode | Batched instructions red first / blue first / any | Every episode assembles in the instructed (or sampled) order without contact |
 | Incompatible roles | Fixed roles contrary to the master | Wrong order fails the predicate; two followers deadlock; two leaders stand off without contact; without Stage B they collide |
+
+### Task T2 training and evaluation (`tests/test_arm_stage_a.py`, `tests/test_t2_pipeline.py`)
+
+| Statement | Check | Result |
+|---|---|---|
+| Twist chunk map | `TwistChunkMap` against `DualArmAssemblyEnv.to_world_twist` | Equal within 1e-12 both ways |
+| Reference propagation | Constant twists over 50 knots | TCP pose equals Exp(t ω) R₀ and p₀ + t v within 1e-12 |
+| P_t rows | Knot-0 share rows of every heard sphere pair | Equal [g; r × g] M and h = −T_c (β + ε)/2 of Stage B, the gripper channel free |
+| Lemma 17(c), Prop. 6 pins | GUIDEDSOLVE on P_t, PyTorch and native kernel | Terminal chunk exact and in P_t; knot 0 is the current twist; the committed prefix is the executed reference |
+| Proposition 6 for arms | 16+ closing encounters with active shares; the Stage-A chunk is published and the arm executor ticks once | Stage B leaves û unchanged (‖u* − û‖ ≤ 1e-6), on both backends; the construction without pins and with only the active shares needs correction in most cases |
+| Parameter budget | `analytic_budget` against built clones (T1, arm, tiny, odd shapes) | Equal module by module; T1 = 18,669,514, T2 = 19,071,949; `check_budget` rejects any other count |
+| Stored views | Expert run with mixed instructions and occlusion levels; every 11th decision | `T2Data.render` and `render_milestones` equal the live views bit for bit, also one decision ahead (the Stage-1 target) |
+| Shards | Write, read, `to_episodes` | Bit-exact round trip; a shard of a different scene geometry is refused |
+| No future in Stage 4 | `team_batch(future=0)` | No future latents; the latent of row t is the one of decision t |
+| Pipeline end to end | Tiny T2 run: collection, Stages 1–5, bundle | Every stage runs, DAgger writes relabelled shards, the bundle loads as task t2 with σ̄ in slot 11 |
+| Table 6 suite | `--eval-suite t2` on that bundle | 3 occlusion levels × 5 variants with balanced orders; payloads ≤ 35 / 36 B; FP16 plans out of band |
+| Launcher | Fake `tmux` | train and eval open `cma-vpa-t2` and `cma-vpa-t2-eval`; `eval-t1` opens `cma-vpa-t1-eval` on the T1 run; status reads the record |
 
 ## SITL results
 
@@ -586,6 +682,37 @@ The following choices fill places where the paper leaves details open.
   * The tracking-error disturbance is scaled so that every sphere sees at most e_track.
   * Grasped parts attach kinematically; there is no contact dynamics.
   * The proximal links are checked for collision but are not covered by the barrier (Remark 1).
+* **Stage A in twist space (Remark 1).** `safety/arm_stage_a.py` builds P_t on the 6H twist channels of a
+  chunk; the gripper channel passes through.
+  * Reference: the previous chunk's world twists, shifted to the decision time, are integrated into TCP
+    poses at the knots: trapezoidal positions and R_{k+1} = Exp(T_c (ω_k + ω_{k+1})/2) R_k. These give the
+    own sphere centres and velocities ċ = v + ω × r. The neighbour spheres move at constant velocity from
+    their latest broadcast.
+  * Shares: every heard sphere pair at every knot gets the share of Eq. (27), with the Lemma 12–14 margins
+    evaluated by `margins.reciprocal_shares`. Stage B of `ArmExecutor` uses the same sphere-space
+    parameters, collision distances and heard rule. Each share becomes the row [g; r × g] on
+    (ξ_{k+1} − ξ_k)/T_c. The rows also include the twist-rate box, the per-axis twist box and |a| ≤ 1.
+  * Proposition 6 from day one: the four T1 lessons all apply. Knot 0 and the knots in flight are pinned to
+    the executed path. Every heard pair keeps its share. The heard set is Stage B's. The attenuation α(σ̄)
+    enters before the last projection.
+  * A share or rate row has 12 nonzeros on two consecutive knots. The native Stage-A kernel takes its band
+    width from the row pattern, so it projects these chunks unchanged (`n_channels = 6`). For H = 32 that
+    is 192 constrained variables and about 1,900 rows, roughly 3.5 ms per arm on one CPU thread here.
+  * Fast closing encounters can make P_t empty at a first decision. A reference that does not brake asks
+    for the same twist rate at every knot, and the twist box cannot accumulate it. GUIDEDSOLVE then leaves
+    the chunk unguided and Stage B and the fallback act. In closed loop the reference is the previous
+    projected chunk, which already brakes.
+* **Trained arm clones.**
+  * a̅_t is the twist setpoint the executor dispatched last, normalized like an action. This holds in the
+    data and at run time (`ArmExecutor.last_twist`).
+  * σ̄ sits in slot 11 of S_t (`CloneConfig.sigma_slot`; slot 10 for T1), where Stage 4 writes the
+    uplink uncertainty.
+  * The goal feature uses a 0.5 m length scale (`goal_length_scale`; 5 m for T1).
+  * `LearnedAssemblyMaster` decodes the uplinks of each env's two arms and runs J_Ω on all envs as one
+    batch. It keeps the sampled global mode for the mission and answers with team-local agent ids, like
+    the rule master.
+  * Occlusion levels can differ per env (`reset(options={"occlusions": [...]})`). Every env draws the
+    largest count of occluders and masks the extra ones, so uniform levels render exactly as before.
 * **ManiSkill3.**
   * `twist_to_pd_ee_delta_pose` and `pd_ee_delta_pose_to_twist` convert to and from the 7-dimensional
     `pd_ee_delta_pose` action (0.1 m and 0.1 rad per step; opposite gripper sign).
@@ -602,12 +729,21 @@ The following choices fill places where the paper leaves details open.
   0.03 ms per tick against 4.7 ms. Without a C compiler the PyTorch path is used and the 30 Hz clone budget
   does not hold.
 * **Trained T1 policy.** The full `ncp-l4` run finished on an NCP L4 in 3 h 15 min (commit 34b3f97;
-  18,669,514 clone and 4,369,876 master parameters). Its first evaluation (20 episodes, N_a = 8, W1, with
-  the first-release Stage A) gave SR 100% for V1 and V0 and 45% for IND (50% stalls, one episode with
-  d_min 0.69 m), and the S1 reversal that led to the Stage A / Stage B audit above. The suite of this
-  commit evaluates the same bundle again, without retraining; its numbers on the L4 are pending.
-* **Task T2 training.** The stage scripts are written for T1 data. The T2 environment, labels, recording
-  and the d_a = 7 clone are in place, but the stage adapters for T2 are not.
+  18,669,514 clone and 4,369,876 master parameters). The suite of commit 7f0da9e evaluated the bundle again
+  without retraining, in 8 min 20 s on the L4. S1 passed. H2 had 0 collisions in 175 episodes. H3 passed
+  with a makespan ratio of 0.322 [0.316, 0.327]. H4 passed with 35 / 36 B payloads. S2 passed, and IND
+  reached 0% CR. Two problems remained, both fixed since:
+  * The Table 7 decision rows were empty: the observer handed CPU inputs to the CUDA benchmark clone.
+  * Stage B was timed in Python, with t_Π^B at 1.17 ms (p99 UCB).
+
+  `bash scripts/setup_and_run_t2_ncp_l4.sh eval-t1` re-runs the T1 suite on that bundle to fill Table 7.
+* **Task T2 training and evaluation.** `run_t2_training.py` and `--eval-suite t2` are implemented and
+  tested end to end with tiny networks on a CPU. The `ncp-l4` T2 run, its wall time on the L4 and the
+  Table 6 numbers are not measured yet.
+* **Stage B for arms runs in PyTorch.** A tick for both arms takes about 2 ms at p50 and 3 ms at p99 on one
+  CPU thread here, without active shares. This is inside the 10 ms period, but slower than the native
+  quadrotor kernel. A native twist-space Stage B needs per-axis asymmetric boxes in the C kernel and was
+  not built in this round. Stage A for arms uses the native kernel.
 
 ## Publishing with `push_to_github.sh`
 

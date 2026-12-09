@@ -168,3 +168,47 @@ esac
         assert "job: FAILED" in r.stdout and "(exit code 7)" in r.stdout and "job output" in r.stdout
     finally:
         tm("kill-server")
+
+
+def test_t2_launcher_runs_in_its_own_self_closing_sessions(tmp_path):
+    """train / eval of the T2 launcher open cma-vpa-t2 / cma-vpa-t2-eval; eval-t1 hands the T1 bundle to the
+    T1 launcher, which opens cma-vpa-t1-eval on the T1 run directory."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "tmux").write_text(FAKE_TMUX)
+    (bindir / "tmux").chmod(0o755)
+    venv = tmp_path / "venv" / "bin"
+    venv.mkdir(parents=True)
+    (venv / "activate").write_text("# test venv\n")
+    e = {k: v for k, v in os.environ.items() if k not in ("TMUX", "CMA_VPA_JOB_SESSION", "TMUX_KEEP_OPEN",
+                                                          "RUN_DIR", "DATA_DIR", "TMUX_SESSION")}
+    e.update(PATH=f"{bindir}:{e['PATH']}", FAKE_TMUX_LOG=str(tmp_path / "tmux.calls"), VENV=str(tmp_path / "venv"),
+             RUN_DIR=str(tmp_path / "t2run"), DATA_DIR=str(tmp_path / "t2data"), T1_RUN_DIR=str(tmp_path / "t1run"))
+    script = ["bash", "scripts/setup_and_run_t2_ncp_l4.sh"]
+
+    def run(step):
+        return subprocess.run(script + [step], cwd=ROOT, env=e, capture_output=True, text=True, timeout=60)
+
+    r = run("train")
+    assert r.returncode == 0, r.stderr
+    c = calls(tmp_path)
+    assert "new-session -d -s cma-vpa-t2 " in c and "setup_and_run_t2_ncp_l4.sh train" in c
+    assert "remain-on-exit off" in c and "CMA_VPA_JOB_SESSION=cma-vpa-t2 " in c
+    assert run("eval").returncode != 0                         # no bundle yet
+    (tmp_path / "t2run" / "bundle.pt").write_text("")
+    assert run("eval").returncode == 0
+    assert "new-session -d -s cma-vpa-t2-eval " in calls(tmp_path)
+    assert run("eval-t1").returncode != 0                      # no T1 bundle
+    (tmp_path / "t1run").mkdir()
+    (tmp_path / "t1run" / "bundle.pt").write_text("")
+    r = run("eval-t1")
+    assert r.returncode == 0, r.stderr
+    c = calls(tmp_path)
+    assert "new-session -d -s cma-vpa-t1-eval " in c and "setup_and_run_ncp_l4.sh eval" in c
+    assert f"RUN_DIR={tmp_path / 't1run'}" in c
+    # status reads the record of a finished job whose session is gone
+    (tmp_path / "t2run" / "train.status").write_text("step=train\nstate=finished\nexit=0\nfinished=2026-12-09 10:00:00\n")
+    r = run("status")
+    assert r.returncode == 0 and "finished" in r.stdout
+    usage = subprocess.run(script, cwd=ROOT, env=e, capture_output=True, text=True, timeout=60)
+    assert usage.returncode == 2 and "eval-t1" in usage.stdout and "cma-vpa-t2-eval" in usage.stdout
